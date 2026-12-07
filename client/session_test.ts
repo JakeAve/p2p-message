@@ -19,6 +19,8 @@ import {
   type SessionEvent,
 } from "./session.ts";
 import {
+  base64urlToBytes,
+  bytesToBase64url,
   decryptPayload,
   derivePathToken,
   deriveSessionKey,
@@ -27,7 +29,11 @@ import {
   exportPublicKeyRaw,
   generateEcdhKeyPair,
   generateFragmentSecret,
+  generateKemKeyPair,
+  hybridSecret,
   importPublicKeyRaw,
+  kemDecapsulate,
+  kemEncapsulate,
   transcriptHash,
 } from "./crypto.ts";
 import {
@@ -43,6 +49,58 @@ function collect(session: Session): SessionEvent[] {
   const events: SessionEvent[] = [];
   session.on((e) => events.push(e));
   return events;
+}
+
+/** Play the remote peer's half of the hybrid handshake with real crypto:
+ * deliver its pubkey, read back the session's kem-ct, and derive the key.
+ * Returns the peer's kem-ct and key-confirm frames unsent, so each test picks
+ * the order they arrive in. */
+async function scriptPeerHandshake(
+  transport: FakeTransport,
+  fragmentSecret: Uint8Array<ArrayBuffer>,
+) {
+  const sent = () => transport.sentData.map((s) => JSON.parse(s));
+  const theirs = sent().find((f) => f.type === "pubkey") as {
+    key: string;
+    kem: string;
+  };
+  const ecdhPair = await generateEcdhKeyPair();
+  const kemPair = generateKemKeyPair();
+  const pub = await exportPublicKeyRaw(ecdhPair.publicKey);
+  const kem = bytesToBase64url(kemPair.publicKey);
+  const out = kemEncapsulate(theirs.kem);
+  transport.emit({
+    type: "data-message",
+    data: JSON.stringify({ v: 2, type: "pubkey", key: pub, kem }),
+  });
+  await flushAsync();
+  const sessionCt = (sent().find((f) => f.type === "kem-ct") as { ct: string })
+    .ct;
+  const ecdh = await deriveSharedSecret(
+    ecdhPair.privateKey,
+    await importPublicKeyRaw(theirs.key),
+  );
+  const shared = hybridSecret(
+    ecdh,
+    { pub, kemSecret: out.sharedSecret },
+    {
+      pub: theirs.key,
+      kemSecret: kemDecapsulate(sessionCt, kemPair.secretKey),
+    },
+  );
+  const key = await deriveSessionKey(fragmentSecret, shared);
+  const confirm = await encryptPayload(key, {
+    type: "key-confirm",
+    transcriptHash: await transcriptHash(
+      `${pub}.${kem}.${out.ct}`,
+      `${theirs.key}.${theirs.kem}.${sessionCt}`,
+    ),
+  });
+  return {
+    key,
+    kemCt: JSON.stringify({ v: 2, type: "kem-ct", ct: out.ct }),
+    confirm: JSON.stringify(confirm),
+  };
 }
 
 export function waitForEvent<T extends SessionEvent["type"]>(
@@ -480,7 +538,7 @@ Deno.test("unknown wire version ends the session with version-mismatch", async (
   const ended = waitForEvent(session, "ended");
   transport.emit({
     type: "data-message",
-    data: JSON.stringify({ v: 2, type: "pubkey", key: "AAAA" }),
+    data: JSON.stringify({ v: 1, type: "pubkey", key: "AAAA" }), // pre-ML-KEM peer
   });
   assertEquals((await ended).reason, "version-mismatch");
 });
@@ -491,10 +549,88 @@ Deno.test("garbage pubkey (bad point) → key-confirm-failed", async () => {
   transport.emit({ type: "data-open" });
   await flushAsync();
   const ended = waitForEvent(session, "ended");
+  const kem = bytesToBase64url(generateKemKeyPair().publicKey);
   transport.emit({
     type: "data-message",
-    data: JSON.stringify({ v: 1, type: "pubkey", key: "not-a-point" }),
+    data: JSON.stringify({ v: 2, type: "pubkey", key: "not-a-point", kem }),
   });
+  assertEquals((await ended).reason, "key-confirm-failed");
+});
+
+Deno.test("garbage ML-KEM encapsulation key → key-confirm-failed", async () => {
+  const { session, transport } = makeCreator();
+  await session.start();
+  transport.emit({ type: "data-open" });
+  await flushAsync();
+  const ended = waitForEvent(session, "ended");
+  const key = await exportPublicKeyRaw((await generateEcdhKeyPair()).publicKey);
+  transport.emit({
+    type: "data-message",
+    data: JSON.stringify({ v: 2, type: "pubkey", key, kem: "AAAA" }),
+  });
+  assertEquals((await ended).reason, "key-confirm-failed");
+});
+
+Deno.test("duplicate peer pubkey is ignored: exactly one kem-ct goes out, handshake still completes", async () => {
+  const { session, transport, fragmentSecret } = makeCreator();
+  await session.start();
+  transport.emit({ type: "data-open" });
+  await flushAsync();
+  const peer = await scriptPeerHandshake(transport, fragmentSecret);
+  const kemCts = () =>
+    transport.sentData.filter((s) => JSON.parse(s).type === "kem-ct").length;
+  // Replay a second (different) pubkey before the handshake finishes.
+  const kem = bytesToBase64url(generateKemKeyPair().publicKey);
+  const key = await exportPublicKeyRaw((await generateEcdhKeyPair()).publicKey);
+  transport.emit({
+    type: "data-message",
+    data: JSON.stringify({ v: 2, type: "pubkey", key, kem }),
+  });
+  await flushAsync();
+  assertEquals(kemCts(), 1);
+  const secure = waitForEvent(session, "secure");
+  transport.emit({ type: "data-message", data: peer.kemCt });
+  transport.emit({ type: "data-message", data: peer.confirm });
+  await secure;
+  // ...and after the key exists, too.
+  transport.emit({
+    type: "data-message",
+    data: JSON.stringify({ v: 2, type: "pubkey", key, kem }),
+  });
+  await flushAsync();
+  assertEquals(kemCts(), 1);
+  assertEquals(session.status, "secure");
+  session.end();
+  await flushAsync();
+});
+
+Deno.test("a peer reflecting our own pubkey back → key-confirm-failed", async () => {
+  const { session, transport } = makeCreator();
+  await session.start();
+  transport.emit({ type: "data-open" });
+  await flushAsync();
+  const ended = waitForEvent(session, "ended");
+  transport.emit({ type: "data-message", data: transport.sentData[0] });
+  assertEquals((await ended).reason, "key-confirm-failed");
+});
+
+Deno.test("tampered ML-KEM ciphertext → key-confirm-failed", async () => {
+  // ML-KEM decapsulation never throws on a well-sized bad ciphertext (implicit
+  // rejection): it yields a different secret, so key-confirm must catch it.
+  const { session, transport, fragmentSecret } = makeCreator();
+  await session.start();
+  transport.emit({ type: "data-open" });
+  await flushAsync();
+  const peer = await scriptPeerHandshake(transport, fragmentSecret);
+  const ct = JSON.parse(peer.kemCt) as { ct: string };
+  const bytes = base64urlToBytes(ct.ct);
+  bytes[0] ^= 1;
+  const ended = waitForEvent(session, "ended");
+  transport.emit({
+    type: "data-message",
+    data: JSON.stringify({ v: 2, type: "kem-ct", ct: bytesToBase64url(bytes) }),
+  });
+  transport.emit({ type: "data-message", data: peer.confirm });
   assertEquals((await ended).reason, "key-confirm-failed");
 });
 
@@ -503,25 +639,12 @@ Deno.test("enc frames arriving before the peer pubkey are buffered, then process
   await session.start();
   transport.emit({ type: "data-open" });
   await flushAsync();
-  // Build the peer side by hand with the real crypto module.
-  const myPubFrame = JSON.parse(transport.sentData[0]) as { key: string };
-  const peerPair = await generateEcdhKeyPair();
-  const peerPubB64 = await exportPublicKeyRaw(peerPair.publicKey);
-  const sessionPub = await importPublicKeyRaw(myPubFrame.key);
-  const shared = await deriveSharedSecret(peerPair.privateKey, sessionPub);
-  const key = await deriveSessionKey(fragmentSecret, shared);
-  const hash = await transcriptHash(peerPubB64, myPubFrame.key);
-  const confirmFrame = await encryptPayload(key, {
-    type: "key-confirm",
-    transcriptHash: hash,
-  });
+  // The peer pubkey is delivered by the helper; the key needs the peer's
+  // kem-ct too, so the enc confirm arriving first must be buffered, not dropped.
+  const peer = await scriptPeerHandshake(transport, fragmentSecret);
   const secure = waitForEvent(session, "secure");
-  // Deliver the encrypted confirm BEFORE the pubkey — must be buffered, not dropped.
-  transport.emit({ type: "data-message", data: JSON.stringify(confirmFrame) });
-  transport.emit({
-    type: "data-message",
-    data: JSON.stringify({ v: 1, type: "pubkey", key: peerPubB64 }),
-  });
+  transport.emit({ type: "data-message", data: peer.confirm });
+  transport.emit({ type: "data-message", data: peer.kemCt });
   await secure;
   assertEquals(session.status, "secure");
   session.end();
@@ -574,27 +697,13 @@ Deno.test("id-less chat (old client) emits chat with undefined id and sends no a
   transport.emit({ type: "data-open" });
   await flushAsync();
 
-  const sessionPub = (transport.sentData
-    .map((s) => JSON.parse(s))
-    .find((f) => f.type === "pubkey") as { key: string }).key;
-  const kp = await generateEcdhKeyPair();
-  const myPub = await exportPublicKeyRaw(kp.publicKey);
-  const shared = await deriveSharedSecret(
-    kp.privateKey,
-    await importPublicKeyRaw(sessionPub),
-  );
-  const key = await deriveSessionKey(fragmentSecret, shared);
-
   const secured = waitForEvent(session, "secure");
-  transport.emit({
-    type: "data-message",
-    data: JSON.stringify({ v: 1, type: "pubkey", key: myPub }),
-  });
-  const confirm = await encryptPayload(key, {
-    type: "key-confirm",
-    transcriptHash: await transcriptHash(myPub, sessionPub),
-  });
-  transport.emit({ type: "data-message", data: JSON.stringify(confirm) });
+  const { key, kemCt, confirm } = await scriptPeerHandshake(
+    transport,
+    fragmentSecret,
+  );
+  transport.emit({ type: "data-message", data: kemCt });
+  transport.emit({ type: "data-message", data: confirm });
   await secured;
 
   const chatEvt = waitForEvent(session, "chat");
@@ -627,10 +736,10 @@ Deno.test("display names travel encrypted after key-confirm and emit peer-identi
   openData(pair.ta, pair.tb);
   assertEquals((await identityAtA).displayName, "Bob");
   assertEquals((await identityAtB).displayName, "Ann");
-  // nothing plaintext except the two pubkey frames ever crossed the channel
+  // nothing plaintext except the public handshake frames ever crossed the channel
   for (const raw of [...pair.ta.sentData, ...pair.tb.sentData]) {
     const frame = JSON.parse(raw) as { type: string };
-    assert(frame.type === "pubkey" || frame.type === "enc");
+    assert(["pubkey", "kem-ct", "enc"].includes(frame.type));
   }
   pair.a.end();
   pair.b.end();
@@ -874,21 +983,11 @@ Deno.test("typing payloads arriving before key-confirm are ignored, and never re
   transport.emit({ type: "data-open" });
   await flushAsync();
 
-  const sessionPub = (transport.sentData
-    .map((s) => JSON.parse(s))
-    .find((f) => f.type === "pubkey") as { key: string }).key;
-  const kp = await generateEcdhKeyPair();
-  const myPub = await exportPublicKeyRaw(kp.publicKey);
-  const shared = await deriveSharedSecret(
-    kp.privateKey,
-    await importPublicKeyRaw(sessionPub),
+  const { key, kemCt, confirm } = await scriptPeerHandshake(
+    transport,
+    fragmentSecret,
   );
-  const key = await deriveSessionKey(fragmentSecret, shared);
-
-  transport.emit({
-    type: "data-message",
-    data: JSON.stringify({ v: 1, type: "pubkey", key: myPub }),
-  });
+  transport.emit({ type: "data-message", data: kemCt });
   const typing = await encryptPayload(key, { type: "typing", active: true });
   transport.emit({ type: "data-message", data: JSON.stringify(typing) });
   await flushAsync();
@@ -896,11 +995,7 @@ Deno.test("typing payloads arriving before key-confirm are ignored, and never re
 
   // The session still completes the handshake afterwards.
   const secured = waitForEvent(session, "secure");
-  const confirm = await encryptPayload(key, {
-    type: "key-confirm",
-    transcriptHash: await transcriptHash(myPub, sessionPub),
-  });
-  transport.emit({ type: "data-message", data: JSON.stringify(confirm) });
+  transport.emit({ type: "data-message", data: confirm });
   await secured;
   assert(!events.some((e) => e.type === "peer-typing")); // still not replayed
   session.end();
@@ -1179,25 +1274,13 @@ async function makeSecureLoneSender() {
   await session.start();
   transport.emit({ type: "data-open" });
   await flushAsync();
-  const myPubFrame = JSON.parse(
-    transport.sentData.find((s) => JSON.parse(s).type === "pubkey")!,
-  ) as { key: string };
-  const peerPair = await generateEcdhKeyPair();
-  const peerPubB64 = await exportPublicKeyRaw(peerPair.publicKey);
-  const sessionPub = await importPublicKeyRaw(myPubFrame.key);
-  const shared = await deriveSharedSecret(peerPair.privateKey, sessionPub);
-  const key = await deriveSessionKey(fragmentSecret, shared);
-  const hash = await transcriptHash(peerPubB64, myPubFrame.key);
   const secure = waitForEvent(session, "secure");
-  transport.emit({
-    type: "data-message",
-    data: JSON.stringify({ v: 1, type: "pubkey", key: peerPubB64 }),
-  });
-  const confirmFrame = await encryptPayload(key, {
-    type: "key-confirm",
-    transcriptHash: hash,
-  });
-  transport.emit({ type: "data-message", data: JSON.stringify(confirmFrame) });
+  const { key, kemCt, confirm } = await scriptPeerHandshake(
+    transport,
+    fragmentSecret,
+  );
+  transport.emit({ type: "data-message", data: kemCt });
+  transport.emit({ type: "data-message", data: confirm });
   await secure;
   return { session, transport, key };
 }

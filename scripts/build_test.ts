@@ -29,6 +29,9 @@ Deno.test("deno task build produces a servable, minified dist/app.js", async () 
   assertEquals(res.headers.get("referrer-policy"), "no-referrer");
   const body = await res.text();
   assert(body.length > 10_000);
-  assert(!body.includes("\n  "), "bundle should be minified");
+  // esbuild appends npm deps' license notices (e.g. @noble's MIT) after the
+  // code; those keep their indentation, so only check the code before them.
+  const code = body.split("/*! Bundled license information:")[0];
+  assert(!code.includes("\n  "), "bundle should be minified");
   await server.shutdown();
 });

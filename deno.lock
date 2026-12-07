@@ -9,6 +9,7 @@
     "jsr:@std/internal@^1.0.12": "1.0.12",
     "jsr:@std/path@1": "1.1.4",
     "jsr:@std/path@^1.0.6": "1.1.4",
+    "npm:@noble/post-quantum@~0.5.4": "0.5.4",
     "npm:@resvg/resvg-wasm@2.6.2": "2.6.2",
     "npm:esbuild@0.20.2": "0.20.2",
     "npm:playwright@*": "1.61.1",
@@ -165,6 +166,22 @@
       "os": ["win32"],
       "cpu": ["x64"]
     },
+    "@noble/curves@2.0.1": {
+      "integrity": "sha512-vs1Az2OOTBiP4q0pwjW5aF0xp9n4MxVrmkFBxc6EKZc6ddYx5gaZiAsZoq0uRRXWbi3AT/sBqn05eRPtn1JCPw==",
+      "dependencies": [
+        "@noble/hashes"
+      ]
+    },
+    "@noble/hashes@2.0.1": {
+      "integrity": "sha512-XlOlEbQcE9fmuXxrVTXCTlG2nlRXa9Rj3rr5Ue/+tX+nmkgbX720YHh0VR3hBF9xDvwnb8D2shVGOwNx+ulArw=="
+    },
+    "@noble/post-quantum@0.5.4": {
+      "integrity": "sha512-leww0zzIirrvwaYMPI9fj6aRIlA/c6Y0/lifQQ1YOOyHEr0MNH3yYpjXeiVG+tWdPps4XxGclFWX2INPO3Yo5w==",
+      "dependencies": [
+        "@noble/curves",
+        "@noble/hashes"
+      ]
+    },
     "@resvg/resvg-wasm@2.6.2": {
       "integrity": "sha512-FqALmHI8D4o6lk/LRWDnhw95z5eO+eAa6ORjVg09YRR7BkcM6oPHU9uyC0gtQG5vpFLvgpeU4+zEAz2H8APHNw=="
     },
@@ -227,6 +244,7 @@
       "jsr:@std/assert@1",
       "jsr:@std/dotenv@~0.225.6",
       "jsr:@std/path@1",
+      "npm:@noble/post-quantum@~0.5.4",
       "npm:@resvg/resvg-wasm@2.6.2",
       "npm:esbuild@0.20.2",
       "npm:playwright@^1.49.0",

@@ -8,23 +8,33 @@ import {
   WireError,
 } from "./wire.ts";
 
-Deno.test("WIRE_VERSION is 1", () => {
-  assertEquals(WIRE_VERSION, 1);
+Deno.test("WIRE_VERSION is 2", () => {
+  assertEquals(WIRE_VERSION, 2);
 });
 
 Deno.test("parseFrame accepts a valid pubkey frame", () => {
-  const raw = JSON.stringify({ v: 1, type: "pubkey", key: "abc123" });
-  assertEquals(parseFrame(raw), { v: 1, type: "pubkey", key: "abc123" });
+  const raw = JSON.stringify({ v: 2, type: "pubkey", key: "abc", kem: "def" });
+  assertEquals(parseFrame(raw), {
+    v: 2,
+    type: "pubkey",
+    key: "abc",
+    kem: "def",
+  });
+});
+
+Deno.test("parseFrame accepts a valid kem-ct frame", () => {
+  const raw = JSON.stringify({ v: 2, type: "kem-ct", ct: "Y3Q" });
+  assertEquals(parseFrame(raw), { v: 2, type: "kem-ct", ct: "Y3Q" });
 });
 
 Deno.test("parseFrame accepts a valid enc frame", () => {
-  const raw = JSON.stringify({ v: 1, type: "enc", iv: "aXY", ct: "Y3Q" });
-  assertEquals(parseFrame(raw), { v: 1, type: "enc", iv: "aXY", ct: "Y3Q" });
+  const raw = JSON.stringify({ v: 2, type: "enc", iv: "aXY", ct: "Y3Q" });
+  assertEquals(parseFrame(raw), { v: 2, type: "enc", iv: "aXY", ct: "Y3Q" });
 });
 
 Deno.test("parseFrame ignores unknown extra fields on valid frames", () => {
-  const raw = JSON.stringify({ v: 1, type: "pubkey", key: "k", junk: true });
-  assertEquals(parseFrame(raw), { v: 1, type: "pubkey", key: "k" });
+  const raw = JSON.stringify({ v: 2, type: "kem-ct", ct: "c", junk: true });
+  assertEquals(parseFrame(raw), { v: 2, type: "kem-ct", ct: "c" });
 });
 
 Deno.test("parseFrame throws bad-json on invalid JSON", () => {
@@ -33,8 +43,9 @@ Deno.test("parseFrame throws bad-json on invalid JSON", () => {
 });
 
 Deno.test("parseFrame throws bad-version on unknown version", () => {
-  const rawV2 = JSON.stringify({ v: 2, type: "pubkey", key: "abc" });
-  const err = assertThrows(() => parseFrame(rawV2), WireError);
+  // v1 = pre-ML-KEM peer (ECDH-only handshake)
+  const rawV1 = JSON.stringify({ v: 1, type: "pubkey", key: "abc" });
+  const err = assertThrows(() => parseFrame(rawV1), WireError);
   assertEquals(err.code, "bad-version");
 
   const rawV0 = JSON.stringify({ v: 0, type: "enc", iv: "a", ct: "b" });
@@ -46,11 +57,14 @@ Deno.test("parseFrame throws bad-frame on missing or wrong fields", () => {
   const cases = [
     JSON.stringify({ type: "pubkey", key: "abc" }), // v missing
     JSON.stringify({ v: "1", type: "pubkey", key: "abc" }), // v not a number
-    JSON.stringify({ v: 1, type: "pubkey" }), // key missing
-    JSON.stringify({ v: 1, type: "pubkey", key: 7 }), // key wrong type
-    JSON.stringify({ v: 1, type: "enc", iv: "aXY" }), // ct missing
-    JSON.stringify({ v: 1, type: "enc", ct: "Y3Q" }), // iv missing
-    JSON.stringify({ v: 1, type: "chat", content: "hi" }), // unknown type
+    JSON.stringify({ v: 2, type: "pubkey", kem: "k" }), // key missing
+    JSON.stringify({ v: 2, type: "pubkey", key: 7, kem: "k" }), // key wrong type
+    JSON.stringify({ v: 2, type: "pubkey", key: "abc" }), // kem missing
+    JSON.stringify({ v: 2, type: "kem-ct" }), // ct missing
+    JSON.stringify({ v: 2, type: "kem-ct", ct: 7 }), // ct wrong type
+    JSON.stringify({ v: 2, type: "enc", iv: "aXY" }), // ct missing
+    JSON.stringify({ v: 2, type: "enc", ct: "Y3Q" }), // iv missing
+    JSON.stringify({ v: 2, type: "chat", content: "hi" }), // unknown type
     JSON.stringify(null),
     JSON.stringify([1, 2]),
     JSON.stringify("pubkey"),

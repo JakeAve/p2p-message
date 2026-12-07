@@ -21,8 +21,12 @@ import {
   exportPublicKeyRaw,
   generateEcdhKeyPair,
   generateFragmentSecret,
+  generateKemKeyPair,
   generateMessageId,
+  hybridSecret,
   importPublicKeyRaw,
+  kemDecapsulate,
+  kemEncapsulate,
   padPlaintext,
   sha256Base64url,
   transcriptHash,
@@ -32,6 +36,7 @@ import {
   BINARY_FRAME_VERSION,
   parseFrame,
   type Payload,
+  WIRE_VERSION,
 } from "../shared/wire.ts";
 import { MAX_MESSAGE_BYTES } from "./ui/format.ts";
 
@@ -155,6 +160,38 @@ async function handshake(): Promise<{
     secretB: await deriveSharedSecret(b.privateKey, a.publicKey),
   };
 }
+
+Deno.test("hybridSecret: both sides build the same ECDH || ML-KEM || ML-KEM bytes", async () => {
+  const a = { ecdh: await generateEcdhKeyPair(), kem: generateKemKeyPair() };
+  const b = { ecdh: await generateEcdhKeyPair(), kem: generateKemKeyPair() };
+  const aPub = await exportPublicKeyRaw(a.ecdh.publicKey);
+  const bPub = await exportPublicKeyRaw(b.ecdh.publicKey);
+  // Each side encapsulates to the other; each decapsulates what it receives.
+  const aToB = kemEncapsulate(bytesToBase64url(b.kem.publicKey));
+  const bToA = kemEncapsulate(bytesToBase64url(a.kem.publicKey));
+  const secretA = hybridSecret(
+    await deriveSharedSecret(a.ecdh.privateKey, b.ecdh.publicKey),
+    { pub: aPub, kemSecret: aToB.sharedSecret },
+    { pub: bPub, kemSecret: kemDecapsulate(bToA.ct, a.kem.secretKey) },
+  );
+  const secretB = hybridSecret(
+    await deriveSharedSecret(b.ecdh.privateKey, a.ecdh.publicKey),
+    { pub: bPub, kemSecret: bToA.sharedSecret },
+    { pub: aPub, kemSecret: kemDecapsulate(aToB.ct, b.kem.secretKey) },
+  );
+  assertEquals(secretA.byteLength, 96); // 32 ECDH + 2 × 32 ML-KEM
+  assertEquals(new Uint8Array(secretA), new Uint8Array(secretB));
+});
+
+Deno.test("kemDecapsulate with the wrong secret key yields a different secret", () => {
+  const right = generateKemKeyPair();
+  const wrong = generateKemKeyPair();
+  const { ct, sharedSecret } = kemEncapsulate(
+    bytesToBase64url(right.publicKey),
+  );
+  assertEquals(kemDecapsulate(ct, right.secretKey), sharedSecret);
+  assertNotEquals(kemDecapsulate(ct, wrong.secretKey), sharedSecret);
+});
 
 Deno.test("deriveSessionKey returns a non-extractable AES-GCM-256 key", async () => {
   const { secretA } = await handshake();
@@ -304,7 +341,7 @@ Deno.test("encryptPayload → decryptPayload round-trips every payload type", as
   ];
   for (const payload of payloads) {
     const frame = await encryptPayload(keyA, payload);
-    assertEquals(frame.v, 1);
+    assertEquals(frame.v, WIRE_VERSION);
     assertEquals(frame.type, "enc");
     assertEquals(await decryptPayload(keyB, frame), payload);
   }
