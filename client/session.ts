@@ -160,6 +160,9 @@ export class Session {
     | null = null;
   /** Serialized event queue: one handler finishes before the next starts. */
   private rx: Promise<void> = Promise.resolve();
+  /** Every encrypt+send and decrypt runs here, one at a time, so wire order
+   * matches call order. Never await `rx` from inside it: rx awaits the lane. */
+  private lane: Promise<unknown> = Promise.resolve();
 
   // Handshake state — fully reset on every (re)key by resetHandshakeState().
   private sessionKey: CryptoKey | null = null;
@@ -263,20 +266,7 @@ export class Session {
       throw new SendUnavailableError();
     }
     const id = generateMessageId();
-    const frame = await encryptPayload(this.sessionKey, {
-      type: "chat",
-      id,
-      content: text,
-    });
-    // Re-check: the peer may have disconnected while we were encrypting.
-    // Without this, transport.sendData would throw its own generic Error
-    // instead of the documented SendUnavailableError.
-    if (
-      this._status !== "secure" || !this.sessionKey || !this.transport.dataOpen
-    ) {
-      throw new SendUnavailableError();
-    }
-    this.transport.sendData(JSON.stringify(frame));
+    await this.sendPayload({ type: "chat", id, content: text });
     return id;
   }
 
@@ -349,17 +339,12 @@ export class Session {
    * secure and the channel is open — a lost "typing" is harmless, so this
    * never throws (unlike sendChat). */
   sendTyping(active: boolean): void {
-    const key = this.sessionKey;
-    if (this._status !== "secure" || !key || !this.transport.dataOpen) return;
-    void encryptPayload(key, { type: "typing", active })
-      .then((frame) => {
-        if (this._status === "secure" && this.transport.dataOpen) {
-          this.transport.sendData(JSON.stringify(frame));
-        }
-      })
-      .catch(() => {
-        // best effort
-      });
+    if (
+      this._status !== "secure" || !this.sessionKey || !this.transport.dataOpen
+    ) return;
+    this.sendPayload({ type: "typing", active }).catch(() => {
+      // best effort
+    });
   }
 
   end(): void {
@@ -371,8 +356,11 @@ export class Session {
     void (async () => {
       if (wasSecure && key && transport.dataOpen) {
         try {
-          const frame = await encryptPayload(key, { type: "end" });
-          transport.sendData(JSON.stringify(frame));
+          // No liveness check: finish() below kills the key synchronously.
+          await this.withCrypto(async () => {
+            const frame = await encryptPayload(key, { type: "end" });
+            transport.sendData(JSON.stringify(frame));
+          });
         } catch {
           // best effort
         }
@@ -409,6 +397,28 @@ export class Session {
         // Unexpected handler failure: fail closed rather than hang.
         this.finish("signaling-lost");
       });
+  }
+
+  private withCrypto<T>(fn: () => Promise<T>): Promise<T> {
+    const job = this.lane.then(fn);
+    this.lane = job.catch(() => {});
+    return job;
+  }
+
+  /** The key is captured at call time, so a job queued before a rekey is
+   * dropped rather than sent under the new key. */
+  private sendPayload(payload: Payload): Promise<void> {
+    const key = this.sessionKey;
+    return this.withCrypto(async () => {
+      if (!key || this.sessionKey !== key || !this.transport.dataOpen) {
+        throw new SendUnavailableError();
+      }
+      const frame = await encryptPayload(key, payload);
+      if (this.sessionKey !== key || !this.transport.dataOpen) {
+        throw new SendUnavailableError();
+      }
+      this.transport.sendData(JSON.stringify(frame));
+    });
   }
 
   private emit(e: SessionEvent): void {
@@ -675,11 +685,10 @@ export class Session {
       }
       this.peerHalf = null;
       this.kemKeyPair = null;
-      const confirm = await encryptPayload(this.sessionKey, {
+      await this.sendPayload({
         type: "key-confirm",
         transcriptHash: this.expectedTranscriptHash,
       });
-      this.transport.sendData(JSON.stringify(confirm));
     } catch {
       this.failHandshake();
       return;
@@ -692,10 +701,11 @@ export class Session {
   }
 
   private async handleEncrypted(frame: EncryptedFrame): Promise<void> {
-    if (!this.sessionKey) return;
+    const key = this.sessionKey;
+    if (!key) return;
     let payload: Payload;
     try {
-      payload = await decryptPayload(this.sessionKey, frame);
+      payload = await this.withCrypto(() => decryptPayload(key, frame));
     } catch {
       // Wrong key (fragment mismatch) or corrupt frame. Pre-confirm this is
       // the loud failure the spec requires; post-confirm we ignore it.
@@ -924,14 +934,7 @@ export class Session {
         name: file.name.slice(0, MAX_FILE_NAME_CHARS),
         mime: file.type || "application/octet-stream",
         sink: this.transport,
-        sendControl: async (p) => {
-          const k = this.sessionKey;
-          if (this._status !== "secure" || !k || !this.transport.dataOpen) {
-            throw new SendUnavailableError();
-          }
-          const frame = await encryptPayload(k, p);
-          this.transport.sendData(JSON.stringify(frame));
-        },
+        sendControl: (p) => this.sendPayload(p),
         onProgress: (bytesDone, bytesTotal) =>
           this.emit({
             type: "file-progress",
@@ -970,17 +973,9 @@ export class Session {
 
   /** Best-effort encrypted file control (cancel/received) — like typing/end. */
   private sendFileControl(payload: Payload): void {
-    const key = this.sessionKey;
-    if (!key) return;
-    void encryptPayload(key, payload)
-      .then((frame) => {
-        if (this._status === "secure" && this.transport.dataOpen) {
-          this.transport.sendData(JSON.stringify(frame));
-        }
-      })
-      .catch(() => {
-        // best effort
-      });
+    this.sendPayload(payload).catch(() => {
+      // best effort
+    });
   }
 
   /** Spec §3 interruption: leaving "secure" kills every transfer at once. */
@@ -1022,17 +1017,9 @@ export class Session {
   /** Best-effort encrypted delivery ack — fire-and-forget like identity/end;
    * the peer may drop mid-encrypt and that must not disturb the session. */
   private sendDeliveredAck(id: string): void {
-    const key = this.sessionKey;
-    if (!key) return;
-    void encryptPayload(key, { type: "delivered", id })
-      .then((frame) => {
-        if (this._status === "secure" && this.transport.dataOpen) {
-          this.transport.sendData(JSON.stringify(frame));
-        }
-      })
-      .catch(() => {
-        // best effort
-      });
+    this.sendPayload({ type: "delivered", id }).catch(() => {
+      // best effort
+    });
   }
 
   private becomeSecure(): void {
@@ -1044,17 +1031,10 @@ export class Session {
     this.emit({ type: "secure", safetyCode: this.safetyCode });
     // Identity travels encrypted, and only after key-confirm verifies (spec §7.4).
     const displayName = this.opts.displayName;
-    const key = this.sessionKey;
-    if (displayName && key) {
-      void encryptPayload(key, { type: "identity", displayName })
-        .then((frame) => {
-          if (this._status === "secure" && this.transport.dataOpen) {
-            this.transport.sendData(JSON.stringify(frame));
-          }
-        })
-        .catch(() => {
-          // best effort
-        });
+    if (displayName) {
+      this.sendPayload({ type: "identity", displayName }).catch(() => {
+        // best effort
+      });
     }
   }
 
