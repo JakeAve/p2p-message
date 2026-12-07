@@ -55,8 +55,10 @@ function startTestServer(
         url.pathname === "/ws" &&
         req.headers.get("upgrade")?.toLowerCase() === "websocket"
       ) {
+        // remoteAddr must be read before the upgrade (see main.ts).
+        const hostname = info.remoteAddr.hostname;
         const { socket, response } = Deno.upgradeWebSocket(req);
-        handler(socket, info.remoteAddr.hostname);
+        handler(socket, hostname);
         return response;
       }
       return new Response("Bad Request", { status: 400 });

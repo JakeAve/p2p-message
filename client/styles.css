@@ -996,7 +996,9 @@ a.start-new {
   animation-delay: 0.4s;
 }
 @keyframes typing-blink {
-  0%, 60%, 100% {
+  0%,
+  60%,
+  100% {
     opacity: 0.3;
   }
   30% {

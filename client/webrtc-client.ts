@@ -21,10 +21,13 @@ export interface TimerApi {
   now(): number;
 }
 
+// Number(): ids are numbers in Deno and browsers, but importing any node:
+// module (server/room-recovery.ts) types the globals as returning Node's
+// Timeout, which also converts to its numeric id.
 export const realTimers: TimerApi = {
-  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  setTimeout: (fn, ms) => Number(setTimeout(fn, ms)),
   clearTimeout: (id) => clearTimeout(id),
-  setInterval: (fn, ms) => setInterval(fn, ms),
+  setInterval: (fn, ms) => Number(setInterval(fn, ms)),
   clearInterval: (id) => clearInterval(id),
   now: () => Date.now(),
 };

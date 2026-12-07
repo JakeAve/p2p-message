@@ -20,7 +20,8 @@ async function route(
     if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 400 });
     }
-    const { socket, response } = Deno.upgradeWebSocket(req);
+    // Read remoteAddr before upgrading: since Deno 2.9 the getter throws
+    // "Request closed" once upgradeWebSocket() has taken the request.
     let hostname = "unknown";
     try {
       hostname = (info?.remoteAddr as Deno.NetAddr | undefined)?.hostname ??
@@ -28,6 +29,7 @@ async function route(
     } catch {
       // Connection may already be closed (client disconnected mid-handshake).
     }
+    const { socket, response } = Deno.upgradeWebSocket(req);
     handleConnection(socket, hostname);
     return response;
   }
