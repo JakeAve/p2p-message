@@ -1,4 +1,5 @@
 {
+  "exclude": [".worktrees/"],
   "compilerOptions": {
     "lib": ["dom", "es2020", "deno.ns"]
   },
