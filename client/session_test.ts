@@ -604,6 +604,16 @@ Deno.test("duplicate peer pubkey is ignored: exactly one kem-ct goes out, handsh
   await flushAsync();
 });
 
+Deno.test("a peer reflecting our own pubkey back → key-confirm-failed", async () => {
+  const { session, transport } = makeCreator();
+  await session.start();
+  transport.emit({ type: "data-open" });
+  await flushAsync();
+  const ended = waitForEvent(session, "ended");
+  transport.emit({ type: "data-message", data: transport.sentData[0] });
+  assertEquals((await ended).reason, "key-confirm-failed");
+});
+
 Deno.test("tampered ML-KEM ciphertext → key-confirm-failed", async () => {
   // ML-KEM decapsulation never throws on a well-sized bad ciphertext (implicit
   // rejection): it yields a different secret, so key-confirm must catch it.

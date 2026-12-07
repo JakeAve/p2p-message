@@ -621,6 +621,10 @@ export class Session {
   ): Promise<void> {
     if (!this.keyPair || this.peerHalf || this.sessionKey) return; // out-of-phase or duplicate pubkey
     try {
+      // A peer echoing our own keys back would otherwise "agree" with us.
+      if (peerPubB64 === this.myPubB64 || peerKemB64 === this.myKemB64) {
+        throw new Error("reflected handshake");
+      }
       const peerKey = await importPublicKeyRaw(peerPubB64);
       const ecdh = await deriveSharedSecret(this.keyPair.privateKey, peerKey);
       const { ct, sharedSecret } = kemEncapsulate(peerKemB64);
