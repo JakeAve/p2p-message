@@ -1,8 +1,14 @@
-export const WIRE_VERSION = 2;
+export const WIRE_VERSION = 3;
 
-export type PubkeyFrame = { v: 2; type: "pubkey"; key: string; kem: string };
-export type KemCtFrame = { v: 2; type: "kem-ct"; ct: string };
-export type EncryptedFrame = { v: 2; type: "enc"; iv: string; ct: string };
+export type PubkeyFrame = { v: 3; type: "pubkey"; key: string; kem: string };
+export type KemCtFrame = { v: 3; type: "kem-ct"; ct: string };
+export type EncryptedFrame = {
+  v: 3;
+  type: "enc";
+  h: string;
+  iv: string;
+  ct: string;
+};
 export type Frame = PubkeyFrame | KemCtFrame | EncryptedFrame;
 
 export type FileCancelReason = "sender" | "receiver" | "error";
@@ -15,6 +21,8 @@ export type FileOffer = {
   size: number;
   chunkSize: number;
   chunkCount: number;
+  /** base64url of the transfer's 32-byte AES-GCM key. */
+  key: string;
 };
 
 export type Payload =
@@ -73,17 +81,18 @@ export function parseFrame(raw: string): Frame {
     typeof obj.key === "string" &&
     typeof obj.kem === "string"
   ) {
-    return { v: 2, type: "pubkey", key: obj.key, kem: obj.kem };
+    return { v: 3, type: "pubkey", key: obj.key, kem: obj.kem };
   }
   if (obj.type === "kem-ct" && typeof obj.ct === "string") {
-    return { v: 2, type: "kem-ct", ct: obj.ct };
+    return { v: 3, type: "kem-ct", ct: obj.ct };
   }
   if (
     obj.type === "enc" &&
+    typeof obj.h === "string" &&
     typeof obj.iv === "string" &&
     typeof obj.ct === "string"
   ) {
-    return { v: 2, type: "enc", iv: obj.iv, ct: obj.ct };
+    return { v: 3, type: "enc", h: obj.h, iv: obj.iv, ct: obj.ct };
   }
   throw new WireError("bad-frame");
 }

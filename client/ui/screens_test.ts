@@ -19,6 +19,7 @@ const ALL_REASONS: EndReason[] = [
   "rate-limited",
   "signaling-lost",
   "version-mismatch",
+  "integrity-failed",
 ];
 
 Deno.test("every EndReason maps to a screen with title, body, and a start-new link", () => {

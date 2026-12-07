@@ -4,12 +4,9 @@
 import {
   BinaryFrameError,
   bytesToBase64url,
-  decryptPayload,
   derivePathToken,
   deriveSafetyCode,
-  deriveSessionKey,
   deriveSharedSecret,
-  encryptPayload,
   exportPublicKeyRaw,
   generateEcdhKeyPair,
   generateKemKeyPair,
@@ -19,8 +16,11 @@ import {
   kemDecapsulate,
   kemEncapsulate,
   type KemKeyPair,
+  padPlaintext,
   transcriptHash,
+  unpadPlaintext,
 } from "./crypto.ts";
+import { deriveRootKey, Ratchet } from "./ratchet.ts";
 import {
   type EncryptedFrame,
   type Frame,
@@ -65,7 +65,8 @@ export type EndReason =
   | "room-full"
   | "rate-limited"
   | "signaling-lost"
-  | "version-mismatch";
+  | "version-mismatch"
+  | "integrity-failed";
 
 export type SessionEvent =
   | { type: "status"; status: SessionStatus }
@@ -145,6 +146,21 @@ export const GRACE_TICK_MS = 1_000;
 export const DEFAULT_INVITE_WINDOW_MS = 600_000; // 10 min (spec §5 preset default)
 export const DEFAULT_GRACE_MS = 120_000; // 2 min (spec §5 preset default)
 
+export async function sealPayload(r: Ratchet, p: Payload): Promise<string> {
+  const msg = await r.encrypt(
+    padPlaintext(new TextEncoder().encode(JSON.stringify(p))),
+  );
+  return JSON.stringify({ v: WIRE_VERSION, type: "enc", ...msg });
+}
+
+export async function openPayload(
+  r: Ratchet,
+  frame: EncryptedFrame,
+): Promise<Payload> {
+  const padded = await r.decrypt({ h: frame.h, iv: frame.iv, ct: frame.ct });
+  return JSON.parse(new TextDecoder().decode(unpadPlaintext(padded)));
+}
+
 export class Session {
   private readonly opts: SessionOptions;
   private readonly transport: Transport;
@@ -165,7 +181,9 @@ export class Session {
   private lane: Promise<unknown> = Promise.resolve();
 
   // Handshake state — fully reset on every (re)key by resetHandshakeState().
-  private sessionKey: CryptoKey | null = null;
+  private ratchet: Ratchet | null = null;
+  /** Kept by end() so payloads queued before it still go out ahead of "end". */
+  private endingRatchet: Ratchet | null = null;
   private keyPair: CryptoKeyPair | null = null;
   private kemKeyPair: KemKeyPair | null = null;
   private myPubB64 = "";
@@ -180,6 +198,7 @@ export class Session {
   private safetyCode = "";
   private expectedTranscriptHash = "";
   private confirmVerified = false;
+  private confirmSent = false;
   /** Inbound-only reorder buffer (spec §5): enc frames pre-key-derivation. */
   private preKeyBuffer: EncryptedFrame[] = [];
   private confirmTimer: number | null = null;
@@ -261,7 +280,7 @@ export class Session {
     // Void behavior (spec §5): never queue. Unless the session is secure and
     // the channel is open right now, the message is refused, not buffered.
     if (
-      this._status !== "secure" || !this.sessionKey || !this.transport.dataOpen
+      this._status !== "secure" || !this.ratchet || !this.transport.dataOpen
     ) {
       throw new SendUnavailableError();
     }
@@ -275,7 +294,7 @@ export class Session {
    * failure, and delivery arrive as session events. */
   sendFile(file: File): string {
     if (
-      this._status !== "secure" || !this.sessionKey || !this.transport.dataOpen
+      this._status !== "secure" || !this.ratchet || !this.transport.dataOpen
     ) {
       throw new SendUnavailableError();
     }
@@ -340,7 +359,7 @@ export class Session {
    * never throws (unlike sendChat). */
   sendTyping(active: boolean): void {
     if (
-      this._status !== "secure" || !this.sessionKey || !this.transport.dataOpen
+      this._status !== "secure" || !this.ratchet || !this.transport.dataOpen
     ) return;
     this.sendPayload({ type: "typing", active }).catch(() => {
       // best effort
@@ -349,21 +368,17 @@ export class Session {
 
   end(): void {
     if (this._status === "ended") return;
-    const key = this.sessionKey;
-    const wasSecure = this._status === "secure";
     const transport = this.transport;
     // Best-effort "end" payload + leave, then transport teardown (C5).
+    const sent = this._status === "secure" && transport.dataOpen
+      ? this.sendPayload({ type: "end" })
+      : Promise.resolve();
+    this.endingRatchet = this.ratchet;
     void (async () => {
-      if (wasSecure && key && transport.dataOpen) {
-        try {
-          // No liveness check: finish() below kills the key synchronously.
-          await this.withCrypto(async () => {
-            const frame = await encryptPayload(key, { type: "end" });
-            transport.sendData(JSON.stringify(frame));
-          });
-        } catch {
-          // best effort
-        }
+      try {
+        await sent;
+      } catch {
+        // best effort
       }
       try {
         transport.leaveRoom();
@@ -405,19 +420,18 @@ export class Session {
     return job;
   }
 
-  /** The key is captured at call time, so a job queued before a rekey is
-   * dropped rather than sent under the new key. */
+  /** The ratchet is captured at call time, so a job queued before a rekey
+   * is dropped rather than sent under the new ratchet. */
   private sendPayload(payload: Payload): Promise<void> {
-    const key = this.sessionKey;
+    const r = this.ratchet;
+    const live = () =>
+      r !== null && (this.ratchet ?? this.endingRatchet) === r &&
+      this.transport.dataOpen;
     return this.withCrypto(async () => {
-      if (!key || this.sessionKey !== key || !this.transport.dataOpen) {
-        throw new SendUnavailableError();
-      }
-      const frame = await encryptPayload(key, payload);
-      if (this.sessionKey !== key || !this.transport.dataOpen) {
-        throw new SendUnavailableError();
-      }
-      this.transport.sendData(JSON.stringify(frame));
+      if (!live()) throw new SendUnavailableError();
+      const frame = await sealPayload(r!, payload);
+      if (!live()) throw new SendUnavailableError();
+      this.transport.sendData(frame);
     });
   }
 
@@ -494,8 +508,13 @@ export class Session {
       case "peer-left":
         // DataChannel-level loss and server-observed loss are equally valid
         // "peer is gone" triggers (spec §5). Our own socket is still fine,
-        // so we wait for the peer to rejoin — no rejoin of our own.
-        if (this._status === "secure" || this._status === "securing") {
+        // so we wait for the peer to rejoin — no rejoin of our own. Losing
+        // the peer after our key-confirm went out means it rejected it.
+        if (this._status === "securing" && this.confirmSent) {
+          this.failHandshake();
+        } else if (
+          this._status === "secure" || this._status === "securing"
+        ) {
           this.enterGrace(false);
         }
         break;
@@ -503,7 +522,11 @@ export class Session {
         this.handleServerError(e.code);
         break;
       case "room-closed":
-        this.finish(e.reason);
+        if (this._status === "securing" && this.confirmSent) {
+          this.failHandshake(); // the peer left because it rejected our confirm
+        } else {
+          this.finish(e.reason);
+        }
         break;
       case "signaling-lost":
         if (this._status === "secure" || this._status === "securing") {
@@ -582,7 +605,7 @@ export class Session {
       this.timers.clearTimeout(this.confirmTimer);
       this.confirmTimer = null;
     }
-    this.sessionKey = null;
+    this.ratchet = null;
     this.keyPair = null;
     this.kemKeyPair = null;
     this.myPubB64 = "";
@@ -591,6 +614,7 @@ export class Session {
     this.safetyCode = "";
     this.expectedTranscriptHash = "";
     this.confirmVerified = false;
+    this.confirmSent = false;
     this.preKeyBuffer = [];
   }
 
@@ -616,7 +640,7 @@ export class Session {
       await this.handlePeerKemCt(frame.ct);
       return;
     }
-    if (!this.sessionKey) {
+    if (!this.ratchet) {
       // The allowed inbound exception (spec §5): hold frames that raced ahead
       // of key derivation; processed in order right after the key exists.
       this.preKeyBuffer.push(frame);
@@ -629,7 +653,7 @@ export class Session {
     peerPubB64: string,
     peerKemB64: string,
   ): Promise<void> {
-    if (!this.keyPair || this.peerHalf || this.sessionKey) return; // out-of-phase or duplicate pubkey
+    if (!this.keyPair || this.peerHalf || this.ratchet) return; // out-of-phase or duplicate pubkey
     try {
       // A peer echoing our own keys back would otherwise "agree" with us.
       if (peerPubB64 === this.myPubB64 || peerKemB64 === this.myKemB64) {
@@ -656,7 +680,8 @@ export class Session {
   private async handlePeerKemCt(peerCtB64: string): Promise<void> {
     const half = this.peerHalf;
     const kemPair = this.kemKeyPair;
-    if (!half || !kemPair || this.sessionKey) return; // out-of-phase or duplicate
+    const keyPair = this.keyPair;
+    if (!half || !kemPair || !keyPair || this.ratchet) return; // out-of-phase or duplicate
     try {
       const peerKemSecret = kemDecapsulate(peerCtB64, kemPair.secretKey);
       const shared = hybridSecret(
@@ -664,10 +689,7 @@ export class Session {
         { pub: this.myPubB64, kemSecret: half.myKemSecret },
         { pub: half.pub, kemSecret: peerKemSecret },
       );
-      this.sessionKey = await deriveSessionKey(
-        this.opts.fragmentSecret,
-        shared,
-      );
+      const root = await deriveRootKey(this.opts.fragmentSecret, shared);
       this.safetyCode = await deriveSafetyCode(
         this.opts.fragmentSecret,
         shared,
@@ -677,7 +699,16 @@ export class Session {
         `${this.myPubB64}.${this.myKemB64}.${half.myCt}`,
         `${half.pub}.${half.kem}.${peerCtB64}`,
       );
-      // Raw secrets are no longer needed once the AES key exists. Best-effort
+      const ad = new TextEncoder().encode(
+        `p2p-msg/${WIRE_VERSION}/${this.expectedTranscriptHash}`,
+      );
+      // Option A roles: the lower ECDH pub is Alice; Bob's handshake key
+      // pair is his first ratchet key.
+      const alice = this.myPubB64 < half.pub;
+      const ratchet = alice
+        ? await Ratchet.initAlice(root, await importPublicKeyRaw(half.pub), ad)
+        : await Ratchet.initBob(root, keyPair, ad);
+      // Raw secrets are no longer needed once the ratchet exists. Best-effort
       // wipe (JS can't guarantee no copies), and drop the references.
       for (const b of [shared, half.ecdh]) new Uint8Array(b).fill(0);
       for (const b of [peerKemSecret, half.myKemSecret, kemPair.secretKey]) {
@@ -685,10 +716,10 @@ export class Session {
       }
       this.peerHalf = null;
       this.kemKeyPair = null;
-      await this.sendPayload({
-        type: "key-confirm",
-        transcriptHash: this.expectedTranscriptHash,
-      });
+      this.keyPair = null;
+      this.ratchet = ratchet;
+      // Alice's confirm is ratchet message 0; Bob answers once it verifies.
+      if (alice) await this.sendConfirm();
     } catch {
       this.failHandshake();
       return;
@@ -700,19 +731,31 @@ export class Session {
     }
   }
 
+  private async sendConfirm(): Promise<void> {
+    await this.sendPayload({
+      type: "key-confirm",
+      transcriptHash: this.expectedTranscriptHash,
+    });
+    this.confirmSent = true;
+  }
+
   private async handleEncrypted(frame: EncryptedFrame): Promise<void> {
-    const key = this.sessionKey;
-    if (!key) return;
-    let payload: Payload;
+    const r = this.ratchet;
+    if (!r) return;
+    let payload: Payload | null;
     try {
-      payload = await this.withCrypto(() => decryptPayload(key, frame));
+      payload = await this.withCrypto(() =>
+        this.ratchet === r ? openPayload(r, frame) : Promise.resolve(null)
+      );
     } catch {
-      // Wrong key (fragment mismatch) or corrupt frame. Pre-confirm this is
-      // the loud failure the spec requires; post-confirm we ignore it.
-      if (!this.confirmVerified) this.failHandshake();
+      // Wrong root (fragment mismatch), a gap, or a corrupt frame. The
+      // ratchet can't skip, so after confirm the chat can't continue either.
+      this.failHandshake(
+        this.confirmVerified ? "integrity-failed" : "key-confirm-failed",
+      );
       return;
     }
-    await this.handlePayload(payload);
+    if (payload) await this.handlePayload(payload);
   }
 
   private async handlePayload(payload: Payload): Promise<void> {
@@ -722,6 +765,14 @@ export class Session {
           this.expectedTranscriptHash !== "" &&
           payload.transcriptHash === this.expectedTranscriptHash
         ) {
+          if (!this.confirmSent) {
+            try {
+              await this.sendConfirm();
+            } catch {
+              this.failHandshake();
+              break;
+            }
+          }
           this.confirmVerified = true;
           this.becomeSecure();
         } else {
@@ -765,8 +816,7 @@ export class Session {
         }
         break;
       case "file-offer": {
-        const key = this.sessionKey;
-        if (!this.confirmVerified || !key) break;
+        if (!this.confirmVerified) break;
         if (this.activeReceive !== null || validateOffer(payload) !== null) {
           this.sendFileControl({
             type: "file-cancel",
@@ -775,7 +825,9 @@ export class Session {
           });
           break;
         }
-        this.activeReceive = new FileReceiveJob(payload, key);
+        const job = await FileReceiveJob.create(payload);
+        if (this._status !== "secure") break;
+        this.activeReceive = job;
         this.emit({
           type: "file-incoming",
           id: payload.id,
@@ -861,13 +913,12 @@ export class Session {
     const job = this.activeReceive;
     if (!job || !this.confirmVerified) return;
     try {
-      const res = await job.acceptFrame(frame);
-      if (!res.match) return;
+      const bytesDone = await job.acceptFrame(frame);
       this.emit({
         type: "file-progress",
         id: job.id,
         direction: "receive",
-        bytesDone: res.bytesDone,
+        bytesDone,
         bytesTotal: job.size,
       });
     } catch (err) {
@@ -903,9 +954,9 @@ export class Session {
   private async drainSendQueueLoop(): Promise<void> {
     while (this.sendQueue.length > 0) {
       const { id, file } = this.sendQueue.shift()!;
-      const key = this.sessionKey;
       if (
-        this._status !== "secure" || !key || !this.transport.dataOpen
+        this._status !== "secure" || !this.ratchet ||
+        !this.transport.dataOpen
       ) {
         this.emit({
           type: "file-failed",
@@ -929,7 +980,6 @@ export class Session {
       }
       const job = new FileSendJob({
         id,
-        key,
         bytes,
         name: file.name.slice(0, MAX_FILE_NAME_CHARS),
         mime: file.type || "application/octet-stream",

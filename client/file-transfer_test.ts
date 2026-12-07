@@ -1,5 +1,10 @@
 // client/file-transfer_test.ts
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertNotEquals,
+  assertRejects,
+} from "@std/assert";
 import {
   type ChunkSink,
   FileReceiveJob,
@@ -8,6 +13,9 @@ import {
   validateOffer,
 } from "./file-transfer.ts";
 import {
+  base64urlToBytes,
+  BinaryFrameError,
+  bytesToBase64url,
   decryptFileChunk,
   encryptFileChunk,
   generateMessageId,
@@ -22,12 +30,15 @@ import {
 } from "../shared/wire.ts";
 import { flushAsync } from "./test-fakes.ts";
 
-function makeAesKey(): Promise<CryptoKey> {
-  return crypto.subtle.generateKey(
-    { name: "AES-GCM", length: 256 },
+function keyOf(offer: Payload): Promise<CryptoKey> {
+  assert(offer.type === "file-offer");
+  return crypto.subtle.importKey(
+    "raw",
+    base64urlToBytes(offer.key),
+    "AES-GCM",
     false,
     ["encrypt", "decrypt"],
-  ) as Promise<CryptoKey>;
+  );
 }
 
 class FakeSink implements ChunkSink {
@@ -47,12 +58,11 @@ class FakeSink implements ChunkSink {
   }
 }
 
-function makeJob(bytes: Uint8Array, key: CryptoKey, sink = new FakeSink()) {
+function makeJob(bytes: Uint8Array, sink = new FakeSink()) {
   const controls: Payload[] = [];
   const progress: number[] = [];
   const job = new FileSendJob({
     id: generateMessageId(),
-    key,
     bytes,
     name: "data.bin",
     mime: "application/octet-stream",
@@ -66,11 +76,11 @@ function makeJob(bytes: Uint8Array, key: CryptoKey, sink = new FakeSink()) {
   return { job, sink, controls, progress };
 }
 
-Deno.test("FileSendJob: offer, in-order chunks that decrypt back, done with hash, progress", async () => {
-  const key = await makeAesKey();
+Deno.test("FileSendJob: offer carrying the key, in-order chunks that decrypt back under it, done with hash, progress", async () => {
   const bytes = crypto.getRandomValues(new Uint8Array(CHUNK_BYTES * 2 + 5));
-  const { job, sink, controls, progress } = makeJob(bytes, key);
+  const { job, sink, controls, progress } = makeJob(bytes);
   assertEquals(await job.run(), true);
+  const key = await keyOf(controls[0]);
 
   assertEquals(controls.length, 2);
   const offer = controls[0];
@@ -98,9 +108,8 @@ Deno.test("FileSendJob: offer, in-order chunks that decrypt back, done with hash
 });
 
 Deno.test("FileSendJob: pauses at high water and resumes on the low event", async () => {
-  const key = await makeAesKey();
   const bytes = new Uint8Array(CHUNK_BYTES * 2);
-  const { job, sink } = makeJob(bytes, key);
+  const { job, sink } = makeJob(bytes);
   sink.bufferedAmount = SEND_HIGH_WATER_BYTES + 1;
   const running = job.run();
   await flushAsync();
@@ -112,8 +121,7 @@ Deno.test("FileSendJob: pauses at high water and resumes on the low event", asyn
 });
 
 Deno.test("FileSendJob: stop() while parked ends the run without file-done", async () => {
-  const key = await makeAesKey();
-  const { job, sink, controls } = makeJob(new Uint8Array(CHUNK_BYTES), key);
+  const { job, sink, controls } = makeJob(new Uint8Array(CHUNK_BYTES));
   sink.bufferedAmount = SEND_HIGH_WATER_BYTES + 1;
   const running = job.run();
   await flushAsync();
@@ -133,6 +141,7 @@ function offerFor(bytes: Uint8Array, id: string): FileOffer {
     size: bytes.length,
     chunkSize: CHUNK_BYTES,
     chunkCount: chunkCountFor(bytes.length),
+    key: bytesToBase64url(crypto.getRandomValues(new Uint8Array(32))),
   };
 }
 
@@ -168,18 +177,24 @@ Deno.test("validateOffer: accepts a sane offer, rejects each violation", () => {
   assertEquals(validateOffer({ ...good, name: "x".repeat(256) }), "bad-name");
   assertEquals(validateOffer({ ...good, chunkSize: 1024 }), "bad-chunking");
   assertEquals(validateOffer({ ...good, chunkCount: 99 }), "bad-chunking");
+  const { key: _, ...keyless } = good;
+  assertEquals(validateOffer(keyless as FileOffer), "bad-key");
+  assertEquals(
+    validateOffer({ ...good, key: bytesToBase64url(new Uint8Array(16)) }),
+    "bad-key",
+  );
+  assertEquals(validateOffer({ ...good, key: "not base64url!" }), "bad-key");
 });
 
 Deno.test("FileReceiveJob: reassembles, verifies hash, builds the Blob", async () => {
-  const key = await makeAesKey();
   const id = generateMessageId();
   const bytes = crypto.getRandomValues(new Uint8Array(CHUNK_BYTES + 7));
-  const job = new FileReceiveJob(offerFor(bytes, id), key);
+  const offer = offerFor(bytes, id);
+  const key = await keyOf(offer);
+  const job = await FileReceiveJob.create(offer);
   const progress: number[] = [];
   for (const frame of await framesFor(bytes, id, key)) {
-    const res = await job.acceptFrame(frame);
-    assert(res.match);
-    progress.push(res.bytesDone);
+    progress.push(await job.acceptFrame(frame));
   }
   assertEquals(progress, [CHUNK_BYTES, bytes.length]);
   const blob = await job.finish(await sha256Base64url(bytes));
@@ -187,28 +202,39 @@ Deno.test("FileReceiveJob: reassembles, verifies hash, builds the Blob", async (
   assertEquals(blob.type, "application/octet-stream");
 });
 
-Deno.test("FileReceiveJob: a chunk for another transfer id is a non-matching no-op", async () => {
-  const key = await makeAesKey();
+Deno.test("per-transfer keys: two transfers get different keys, and a chunk from one fails to decrypt in the other", async () => {
   const bytes = new Uint8Array(10);
-  const job = new FileReceiveJob(offerFor(bytes, generateMessageId()), key);
-  const stray = await encryptFileChunk(key, generateMessageId(), 0, bytes);
-  assertEquals(await job.acceptFrame(stray), { match: false });
+  const a = makeJob(bytes);
+  const b = makeJob(bytes);
+  await a.job.run();
+  await b.job.run();
+  const offerA = a.controls[0];
+  const offerB = b.controls[0];
+  assert(offerA.type === "file-offer" && offerB.type === "file-offer");
+  assertNotEquals(offerA.key, offerB.key);
+  const receiveB = await FileReceiveJob.create(offerB);
+  const err = await assertRejects(
+    () => receiveB.acceptFrame(a.sink.frames[0]),
+    BinaryFrameError,
+  );
+  assertEquals(err.code, "bad-frame");
 });
 
 Deno.test("FileReceiveJob: out-of-order seq throws", async () => {
-  const key = await makeAesKey();
   const id = generateMessageId();
   const bytes = new Uint8Array(CHUNK_BYTES * 2);
-  const job = new FileReceiveJob(offerFor(bytes, id), key);
-  const frames = await framesFor(bytes, id, key);
+  const offer = offerFor(bytes, id);
+  const job = await FileReceiveJob.create(offer);
+  const frames = await framesFor(bytes, id, await keyOf(offer));
   await assertRejects(() => job.acceptFrame(frames[1])); // expected seq 0
 });
 
 Deno.test("FileReceiveJob: finish with a wrong hash throws; finish incomplete throws", async () => {
-  const key = await makeAesKey();
   const id = generateMessageId();
   const bytes = crypto.getRandomValues(new Uint8Array(64));
-  const job = new FileReceiveJob(offerFor(bytes, id), key);
+  const offer = offerFor(bytes, id);
+  const key = await keyOf(offer);
+  const job = await FileReceiveJob.create(offer);
   await assertRejects(() =>
     job.finish("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
   );

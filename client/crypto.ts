@@ -1,7 +1,6 @@
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import {
   BINARY_FRAME_VERSION,
-  type EncryptedFrame,
   type Payload,
   WIRE_VERSION,
 } from "../shared/wire.ts";
@@ -211,10 +210,12 @@ export function unpadPlaintext(padded: Uint8Array): Uint8Array {
   return padded.slice(0, delimiterIndex);
 }
 
+type StaticKeyFrame = { v: number; type: "enc"; iv: string; ct: string };
+
 export async function encryptPayload(
   key: CryptoKey,
   payload: Payload,
-): Promise<EncryptedFrame> {
+): Promise<StaticKeyFrame> {
   const plaintext = new TextEncoder().encode(JSON.stringify(payload));
   const padded = padPlaintext(plaintext);
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -233,7 +234,7 @@ export async function encryptPayload(
 
 export async function decryptPayload(
   key: CryptoKey,
-  frame: EncryptedFrame,
+  frame: StaticKeyFrame,
 ): Promise<Payload> {
   const padded = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: base64urlToBytes(frame.iv) },

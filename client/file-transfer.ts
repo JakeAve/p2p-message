@@ -11,6 +11,8 @@ import {
   type Payload,
 } from "../shared/wire.ts";
 import {
+  base64urlToBytes,
+  bytesToBase64url,
   decryptFileChunk,
   encryptFileChunk,
   sha256Base64url,
@@ -30,7 +32,6 @@ export const SEND_HIGH_WATER_BYTES = 1_048_576; // 1 MB
 
 export interface FileSendOptions {
   id: string;
-  key: CryptoKey;
   bytes: Uint8Array;
   name: string;
   mime: string;
@@ -39,6 +40,15 @@ export interface FileSendOptions {
   sendControl: (p: Payload) => Promise<void>;
   onProgress: (bytesDone: number, bytesTotal: number) => void;
   highWater?: number;
+}
+
+const FILE_KEY_BYTES = 32;
+
+function importFileKey(raw: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, [
+    "encrypt",
+    "decrypt",
+  ]);
 }
 
 export class FileSendJob {
@@ -59,11 +69,13 @@ export class FileSendJob {
 
   /** Resolves true when file-done was sent, false when stopped early. */
   async run(): Promise<boolean> {
-    const { bytes, key, sink, name, mime } = this.opts;
+    const { bytes, sink, name, mime } = this.opts;
     const highWater = this.opts.highWater ?? SEND_HIGH_WATER_BYTES;
     const total = bytes.length;
     const count = chunkCountFor(total);
     const sha256 = await sha256Base64url(bytes as Uint8Array<ArrayBuffer>);
+    const rawKey = crypto.getRandomValues(new Uint8Array(FILE_KEY_BYTES));
+    const key = await importFileKey(rawKey);
     if (this.stopped) return false;
     await this.opts.sendControl({
       type: "file-offer",
@@ -73,6 +85,7 @@ export class FileSendJob {
       size: total,
       chunkSize: CHUNK_BYTES,
       chunkCount: count,
+      key: bytesToBase64url(rawKey),
     });
     for (let seq = 0; seq < count; seq++) {
       if (this.stopped) return false;
@@ -119,7 +132,12 @@ export class FileSendJob {
   }
 }
 
-export type OfferProblem = "empty" | "too-large" | "bad-name" | "bad-chunking";
+export type OfferProblem =
+  | "empty"
+  | "too-large"
+  | "bad-name"
+  | "bad-chunking"
+  | "bad-key";
 
 /** Receiver-side offer validation (spec §3) — defense in depth. */
 export function validateOffer(offer: FileOffer): OfferProblem | null {
@@ -134,13 +152,18 @@ export function validateOffer(offer: FileOffer): OfferProblem | null {
   ) {
     return "bad-chunking";
   }
+  try {
+    if (
+      typeof offer.key !== "string" ||
+      base64urlToBytes(offer.key).length !== FILE_KEY_BYTES
+    ) {
+      return "bad-key";
+    }
+  } catch {
+    return "bad-key";
+  }
   return null;
 }
-
-export type AcceptResult = { match: false } | {
-  match: true;
-  bytesDone: number;
-};
 
 export class FileReceiveJob {
   readonly id: string;
@@ -152,7 +175,7 @@ export class FileReceiveJob {
   private bytesReceived = 0;
   private nextSeq = 0;
 
-  constructor(offer: FileOffer, key: CryptoKey) {
+  private constructor(offer: FileOffer, key: CryptoKey) {
     this.id = offer.id;
     this.name = offer.name;
     this.mime = offer.mime;
@@ -160,16 +183,22 @@ export class FileReceiveJob {
     this.key = key;
   }
 
+  /** The offer must have passed validateOffer. */
+  static async create(offer: FileOffer): Promise<FileReceiveJob> {
+    return new FileReceiveJob(
+      offer,
+      await importFileKey(base64urlToBytes(offer.key)),
+    );
+  }
+
   /**
-   * Decrypt and store one binary frame. A decryptable chunk addressed to a
-   * DIFFERENT transfer id is a stale straggler (e.g. sent before our cancel
-   * reached the peer): reported as non-matching, not an error. Throws on
-   * decrypt failure, out-of-order seq, or byte overflow — all fatal for
-   * this transfer.
+   * Decrypt and store one binary frame; resolves to the bytes received so
+   * far. Throws on decrypt failure, a foreign transfer id, out-of-order seq,
+   * or byte overflow — all fatal for this transfer.
    */
-  async acceptFrame(frame: ArrayBuffer): Promise<AcceptResult> {
+  async acceptFrame(frame: ArrayBuffer): Promise<number> {
     const { transferId, seq, bytes } = await decryptFileChunk(this.key, frame);
-    if (transferId !== this.id) return { match: false };
+    if (transferId !== this.id) throw new Error("chunk for another transfer");
     if (seq !== this.nextSeq) {
       throw new Error(
         `chunk out of order: got ${seq}, expected ${this.nextSeq}`,
@@ -181,7 +210,7 @@ export class FileReceiveJob {
     this.chunks.push(bytes);
     this.nextSeq++;
     this.bytesReceived += bytes.length;
-    return { match: true, bytesDone: this.bytesReceived };
+    return this.bytesReceived;
   }
 
   /** Verify completeness + hash, assemble the Blob. Throws on mismatch. */
