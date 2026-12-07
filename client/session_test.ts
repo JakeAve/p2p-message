@@ -60,7 +60,7 @@ async function scriptPeerHandshake(
   fragmentSecret: Uint8Array<ArrayBuffer>,
 ) {
   const sent = () => transport.sentData.map((s) => JSON.parse(s));
-  const theirs = sent().find((f) => f.type === "pubkey") as {
+  const theirs = sent().filter((f) => f.type === "pubkey").pop() as {
     key: string;
     kem: string;
   };
@@ -74,8 +74,8 @@ async function scriptPeerHandshake(
     data: JSON.stringify({ v: 2, type: "pubkey", key: pub, kem }),
   });
   await flushAsync();
-  const sessionCt = (sent().find((f) => f.type === "kem-ct") as { ct: string })
-    .ct;
+  const sessionCt =
+    (sent().filter((f) => f.type === "kem-ct").pop() as { ct: string }).ct;
   const ecdh = await deriveSharedSecret(
     ecdhPair.privateKey,
     await importPublicKeyRaw(theirs.key),
@@ -1348,4 +1348,112 @@ Deno.test("pendingAckId: cancelFile after file-done locally fails the send with 
   assertEquals(transport.sentData.length, sentBefore); // no file-cancel (or anything else) sent
   session.end();
   await flushAsync();
+});
+
+/** Park the next crypto.subtle.encrypt call until the returned release runs. */
+function parkNextEncrypt(): () => void {
+  const original = crypto.subtle.encrypt;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => release = r);
+  crypto.subtle.encrypt = async function (...args) {
+    crypto.subtle.encrypt = original;
+    await gate;
+    return original.apply(this, args);
+  };
+  return () => {
+    crypto.subtle.encrypt = original;
+    release();
+  };
+}
+
+/** Decrypt every enc frame sent from index `from` on; null where `key` fails. */
+function decryptSent(transport: FakeTransport, from: number, key: CryptoKey) {
+  return Promise.all(
+    transport.sentData.slice(from).map((s) => JSON.parse(s))
+      .filter((f) => f.type === "enc")
+      .map((f) => decryptPayload(key, f).catch(() => null)),
+  );
+}
+
+async function makeSecureLoneCreator() {
+  const made = makeCreator();
+  await made.session.start();
+  made.transport.emit({ type: "peer-joined", peerId: "joiner-peer" });
+  made.transport.emit({ type: "data-open" });
+  await flushAsync();
+  const peer = await scriptPeerHandshake(made.transport, made.fragmentSecret);
+  const secure = waitForEvent(made.session, "secure");
+  made.transport.emit({ type: "data-message", data: peer.kemCt });
+  made.transport.emit({ type: "data-message", data: peer.confirm });
+  await secure;
+  return { ...made, key: peer.key };
+}
+
+Deno.test("crypto lane: typing, chat, typing, chat fired together reach the wire in call order", async () => {
+  const { session, transport, key } = await makeSecureLoneCreator();
+  const from = transport.sentData.length;
+  const release = parkNextEncrypt();
+  session.sendTyping(true);
+  const first = session.sendChat("one");
+  session.sendTyping(false);
+  const second = session.sendChat("two");
+  await flushAsync();
+  release();
+  await Promise.all([first, second]);
+  await flushAsync();
+  assertEquals(await decryptSent(transport, from, key), [
+    { type: "typing", active: true },
+    { type: "chat", id: await first, content: "one" },
+    { type: "typing", active: false },
+    { type: "chat", id: await second, content: "two" },
+  ]);
+  session.end();
+  await flushAsync();
+});
+
+Deno.test("crypto lane: a payload queued before peer loss is dropped, never sent under the new key", async () => {
+  const { session, transport, fragmentSecret, key: oldKey } =
+    await makeSecureLoneCreator();
+  const from = transport.sentData.length;
+  const release = parkNextEncrypt();
+  session.sendTyping(true); // in flight, parked
+  session.sendTyping(false); // queued behind it
+  await flushAsync();
+  transport.emit({ type: "peer-left", peerId: "joiner-peer" });
+  transport.emit({ type: "data-open" });
+  await flushAsync();
+  const peer = await scriptPeerHandshake(transport, fragmentSecret);
+  transport.emit({ type: "data-message", data: peer.kemCt });
+  await flushAsync();
+  release();
+  const secure = waitForEvent(session, "secure");
+  transport.emit({ type: "data-message", data: peer.confirm });
+  await secure;
+  await flushAsync();
+  assertEquals(
+    (await decryptSent(transport, from, oldKey)).filter(Boolean),
+    [],
+  );
+  assertEquals(
+    (await decryptSent(transport, from, peer.key)).map((p) => p?.type),
+    ["key-confirm"],
+  );
+  session.end();
+  await flushAsync();
+});
+
+Deno.test("crypto lane: end() waits its turn behind a busy lane and still delivers end", async () => {
+  const pair = await makeSecurePair();
+  const release = parkNextEncrypt();
+  pair.a.sendTyping(true);
+  await flushAsync();
+  const endedB = waitForEvent(pair.b, "ended");
+  pair.a.end();
+  await flushAsync();
+  assertEquals(pair.b.status, "secure");
+  release();
+  assertEquals((await endedB).reason, "peer-ended");
+  await flushAsync();
+  assert(pair.ta.calls.includes("leave"));
+  assert(pair.ta.calls.includes("close"));
 });
