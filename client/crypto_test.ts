@@ -34,7 +34,6 @@ import {
 } from "./crypto.ts";
 import {
   BINARY_FRAME_VERSION,
-  parseFrame,
   type Payload,
   WIRE_VERSION,
 } from "../shared/wire.ts";
@@ -347,12 +346,11 @@ Deno.test("encryptPayload → decryptPayload round-trips every payload type", as
   }
 });
 
-Deno.test("encryptPayload emits a parseFrame-valid frame with fresh IVs", async () => {
+Deno.test("encryptPayload emits fresh IVs", async () => {
   const { keyA } = await securedPair();
   const payload: Payload = { type: "chat", content: "hello" };
   const f1 = await encryptPayload(keyA, payload);
   const f2 = await encryptPayload(keyA, payload);
-  assertEquals(parseFrame(JSON.stringify(f1)), f1);
   assertEquals(base64urlToBytes(f1.iv).length, 12);
   assertNotEquals(f1.iv, f2.iv); // fresh random IV per message
   assertNotEquals(f1.ct, f2.ct);

@@ -16,11 +16,13 @@ carries the traffic, the relay additionally sees encrypted packet timing and
 volume. That's it.
 
 **What the server cannot see.** Message content, ever — messages travel
-peer-to-peer, encrypted twice (WebRTC's mandatory DTLS, plus an app-layer
-AES-GCM key that only the two browsers can derive). The encryption key material
-lives in the URL _fragment_ (the part after `#`), which browsers never send in
-HTTP requests — so the server never sees the key either, even though it serves
-the page.
+peer-to-peer, encrypted twice (WebRTC's mandatory DTLS, plus an app-layer Double
+Ratchet that only the two browsers can run). The ratchet gives every message its
+own AES-GCM key and keeps moving forward, so a key stolen later can't decrypt
+earlier messages. Each file transfer gets its own random key, sent inside an
+encrypted message. The secret that seeds it all lives in the URL _fragment_ (the
+part after `#`), which browsers never send in HTTP requests — so the server
+never sees it either, even though it serves the page.
 
 **The honest caveat: the link is the secret.** Whoever obtains the full link
 first can join the room as if they were the intended recipient. No link-based,

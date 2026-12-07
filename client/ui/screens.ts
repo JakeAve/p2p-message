@@ -77,6 +77,13 @@ export function screenForEndReason(reason: EndReason): Screen {
       };
     case "version-mismatch":
       return VERSION_MISMATCH_SCREEN;
+    case "integrity-failed":
+      return {
+        title: "Secure connection broken",
+        body:
+          `A message failed its security check, so the chat was closed. ${GONE}`,
+        startNew: true,
+      };
   }
 }
 

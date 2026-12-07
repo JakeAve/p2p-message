@@ -13,19 +13,20 @@ import {
   FileRejectedError,
   GRACE_TICK_MS,
   KEY_CONFIRM_TIMEOUT_MS,
+  openPayload,
   REJOIN_RETRY_MS,
+  sealPayload,
   SendUnavailableError,
   Session,
   type SessionEvent,
 } from "./session.ts";
+import { deriveRootKey, Ratchet } from "./ratchet.ts";
+import type { Payload } from "../shared/wire.ts";
 import {
   base64urlToBytes,
   bytesToBase64url,
-  decryptPayload,
   derivePathToken,
-  deriveSessionKey,
   deriveSharedSecret,
-  encryptPayload,
   exportPublicKeyRaw,
   generateEcdhKeyPair,
   generateFragmentSecret,
@@ -52,55 +53,77 @@ function collect(session: Session): SessionEvent[] {
 }
 
 /** Play the remote peer's half of the hybrid handshake with real crypto:
- * deliver its pubkey, read back the session's kem-ct, and derive the key.
- * Returns the peer's kem-ct and key-confirm frames unsent, so each test picks
- * the order they arrive in. */
+ * deliver its pubkey, read back the session's kem-ct, and set up the peer's
+ * ratchet in `role` (its ECDH key is regenerated until the pubkey sort gives
+ * it that role). Returns the peer's kem-ct, and for Alice her key-confirm,
+ * unsent, so each test picks the order they arrive in. `recv` must be fed
+ * every enc frame the session sends, in order. */
 async function scriptPeerHandshake(
   transport: FakeTransport,
   fragmentSecret: Uint8Array<ArrayBuffer>,
-) {
+  role: "alice" | "bob",
+): Promise<{
+  kemCt: string;
+  confirm?: string;
+  send(p: Payload): Promise<string>;
+  recv(frameJson: string): Promise<Payload>;
+}> {
   const sent = () => transport.sentData.map((s) => JSON.parse(s));
   const theirs = sent().filter((f) => f.type === "pubkey").pop() as {
     key: string;
     kem: string;
   };
-  const ecdhPair = await generateEcdhKeyPair();
+  let ecdhPair: CryptoKeyPair, pub: string;
+  do {
+    ecdhPair = await generateEcdhKeyPair();
+    pub = await exportPublicKeyRaw(ecdhPair.publicKey);
+  } while ((pub < theirs.key) !== (role === "alice"));
   const kemPair = generateKemKeyPair();
-  const pub = await exportPublicKeyRaw(ecdhPair.publicKey);
   const kem = bytesToBase64url(kemPair.publicKey);
   const out = kemEncapsulate(theirs.kem);
   transport.emit({
     type: "data-message",
-    data: JSON.stringify({ v: 2, type: "pubkey", key: pub, kem }),
+    data: JSON.stringify({ v: 3, type: "pubkey", key: pub, kem }),
   });
   await flushAsync();
   const sessionCt =
     (sent().filter((f) => f.type === "kem-ct").pop() as { ct: string }).ct;
-  const ecdh = await deriveSharedSecret(
-    ecdhPair.privateKey,
-    await importPublicKeyRaw(theirs.key),
-  );
+  const sessionPub = await importPublicKeyRaw(theirs.key);
   const shared = hybridSecret(
-    ecdh,
+    await deriveSharedSecret(ecdhPair.privateKey, sessionPub),
     { pub, kemSecret: out.sharedSecret },
     {
       pub: theirs.key,
       kemSecret: kemDecapsulate(sessionCt, kemPair.secretKey),
     },
   );
-  const key = await deriveSessionKey(fragmentSecret, shared);
-  const confirm = await encryptPayload(key, {
-    type: "key-confirm",
-    transcriptHash: await transcriptHash(
-      `${pub}.${kem}.${out.ct}`,
-      `${theirs.key}.${theirs.kem}.${sessionCt}`,
-    ),
-  });
+  const hash = await transcriptHash(
+    `${pub}.${kem}.${out.ct}`,
+    `${theirs.key}.${theirs.kem}.${sessionCt}`,
+  );
+  const root = await deriveRootKey(fragmentSecret, shared);
+  const ad = new TextEncoder().encode(`p2p-msg/3/${hash}`);
+  const ratchet = role === "alice"
+    ? await Ratchet.initAlice(root, sessionPub, ad)
+    : await Ratchet.initBob(root, ecdhPair, ad);
   return {
-    key,
-    kemCt: JSON.stringify({ v: 2, type: "kem-ct", ct: out.ct }),
-    confirm: JSON.stringify(confirm),
+    kemCt: JSON.stringify({ v: 3, type: "kem-ct", ct: out.ct }),
+    confirm: role === "alice"
+      ? await sealPayload(ratchet, {
+        type: "key-confirm",
+        transcriptHash: hash,
+      })
+      : undefined,
+    send: (p) => sealPayload(ratchet, p),
+    recv: (frameJson) => openPayload(ratchet, JSON.parse(frameJson)),
   };
+}
+
+/** The session's enc frames, as sent, from sentData index `from` on. */
+function encSent(transport: FakeTransport, from = 0): string[] {
+  return transport.sentData.slice(from).filter((s) =>
+    JSON.parse(s).type === "enc"
+  );
 }
 
 export function waitForEvent<T extends SessionEvent["type"]>(
@@ -508,11 +531,53 @@ Deno.test("full handshake with real crypto: both secure, equal 6-digit safety co
   await flushAsync();
 });
 
+Deno.test("ratchet roles: a secure pair reaches secure with equal safety codes whether the creator is Alice or Bob", async () => {
+  const pubOf = (t: FakeTransport) => JSON.parse(t.sentData[0]).key as string;
+  for (const creatorIsAlice of [true, false]) {
+    for (let tries = 0;; tries++) {
+      assert(tries < 40, "never drew the wanted role");
+      const pair = await makeSecurePair();
+      const matched = (pubOf(pair.ta) < pubOf(pair.tb)) === creatorIsAlice;
+      if (matched) {
+        assertEquals(pair.a.status, "secure");
+        assertEquals(pair.b.status, "secure");
+        assertEquals(pair.safetyCodeA, pair.safetyCodeB);
+      }
+      pair.a.end();
+      pair.b.end();
+      await flushAsync();
+      if (matched) break;
+    }
+  }
+});
+
 Deno.test("mismatched fragmentSecret: key-confirm fails on both sides", async () => {
   const pair = await makeStartedPair(generateFragmentSecret()); // joiner has a different secret
   const endedA = waitForEvent(pair.a, "ended");
   const endedB = waitForEvent(pair.b, "ended");
   openData(pair.ta, pair.tb);
+  // Bob rejects Alice's confirm and closes; Alice sees the channel drop.
+  const survivor = await Promise.race([
+    endedA.then(() => pair.tb),
+    endedB.then(() => pair.ta),
+  ]);
+  survivor.emit({ type: "data-closed" });
+  const [ea, eb] = await Promise.all([endedA, endedB]);
+  assertEquals(ea.reason, "key-confirm-failed");
+  assertEquals(eb.reason, "key-confirm-failed");
+});
+
+Deno.test("mismatched fragmentSecret: Alice ends key-confirm-failed even when room-closed arrives before the channel drops", async () => {
+  const pair = await makeStartedPair(generateFragmentSecret());
+  const endedA = waitForEvent(pair.a, "ended");
+  const endedB = waitForEvent(pair.b, "ended");
+  openData(pair.ta, pair.tb);
+  // Bob rejects Alice's confirm and leaves; the server closes the room.
+  const survivor = await Promise.race([
+    endedA.then(() => pair.tb),
+    endedB.then(() => pair.ta),
+  ]);
+  survivor.emit({ type: "room-closed", reason: "peer-ended" });
   const [ea, eb] = await Promise.all([endedA, endedB]);
   assertEquals(ea.reason, "key-confirm-failed");
   assertEquals(eb.reason, "key-confirm-failed");
@@ -543,6 +608,21 @@ Deno.test("unknown wire version ends the session with version-mismatch", async (
   assertEquals((await ended).reason, "version-mismatch");
 });
 
+Deno.test("a v2 peer gets version-mismatch", async () => {
+  const { session, transport } = makeCreator();
+  await session.start();
+  transport.emit({ type: "data-open" });
+  await flushAsync();
+  const ended = waitForEvent(session, "ended");
+  const key = await exportPublicKeyRaw((await generateEcdhKeyPair()).publicKey);
+  const kem = bytesToBase64url(generateKemKeyPair().publicKey);
+  transport.emit({
+    type: "data-message",
+    data: JSON.stringify({ v: 2, type: "pubkey", key, kem }),
+  });
+  assertEquals((await ended).reason, "version-mismatch");
+});
+
 Deno.test("garbage pubkey (bad point) → key-confirm-failed", async () => {
   const { session, transport } = makeCreator();
   await session.start();
@@ -552,7 +632,7 @@ Deno.test("garbage pubkey (bad point) → key-confirm-failed", async () => {
   const kem = bytesToBase64url(generateKemKeyPair().publicKey);
   transport.emit({
     type: "data-message",
-    data: JSON.stringify({ v: 2, type: "pubkey", key: "not-a-point", kem }),
+    data: JSON.stringify({ v: 3, type: "pubkey", key: "not-a-point", kem }),
   });
   assertEquals((await ended).reason, "key-confirm-failed");
 });
@@ -566,7 +646,7 @@ Deno.test("garbage ML-KEM encapsulation key → key-confirm-failed", async () =>
   const key = await exportPublicKeyRaw((await generateEcdhKeyPair()).publicKey);
   transport.emit({
     type: "data-message",
-    data: JSON.stringify({ v: 2, type: "pubkey", key, kem: "AAAA" }),
+    data: JSON.stringify({ v: 3, type: "pubkey", key, kem: "AAAA" }),
   });
   assertEquals((await ended).reason, "key-confirm-failed");
 });
@@ -576,7 +656,7 @@ Deno.test("duplicate peer pubkey is ignored: exactly one kem-ct goes out, handsh
   await session.start();
   transport.emit({ type: "data-open" });
   await flushAsync();
-  const peer = await scriptPeerHandshake(transport, fragmentSecret);
+  const peer = await scriptPeerHandshake(transport, fragmentSecret, "alice");
   const kemCts = () =>
     transport.sentData.filter((s) => JSON.parse(s).type === "kem-ct").length;
   // Replay a second (different) pubkey before the handshake finishes.
@@ -584,18 +664,18 @@ Deno.test("duplicate peer pubkey is ignored: exactly one kem-ct goes out, handsh
   const key = await exportPublicKeyRaw((await generateEcdhKeyPair()).publicKey);
   transport.emit({
     type: "data-message",
-    data: JSON.stringify({ v: 2, type: "pubkey", key, kem }),
+    data: JSON.stringify({ v: 3, type: "pubkey", key, kem }),
   });
   await flushAsync();
   assertEquals(kemCts(), 1);
   const secure = waitForEvent(session, "secure");
   transport.emit({ type: "data-message", data: peer.kemCt });
-  transport.emit({ type: "data-message", data: peer.confirm });
+  transport.emit({ type: "data-message", data: peer.confirm! });
   await secure;
   // ...and after the key exists, too.
   transport.emit({
     type: "data-message",
-    data: JSON.stringify({ v: 2, type: "pubkey", key, kem }),
+    data: JSON.stringify({ v: 3, type: "pubkey", key, kem }),
   });
   await flushAsync();
   assertEquals(kemCts(), 1);
@@ -621,16 +701,16 @@ Deno.test("tampered ML-KEM ciphertext → key-confirm-failed", async () => {
   await session.start();
   transport.emit({ type: "data-open" });
   await flushAsync();
-  const peer = await scriptPeerHandshake(transport, fragmentSecret);
+  const peer = await scriptPeerHandshake(transport, fragmentSecret, "alice");
   const ct = JSON.parse(peer.kemCt) as { ct: string };
   const bytes = base64urlToBytes(ct.ct);
   bytes[0] ^= 1;
   const ended = waitForEvent(session, "ended");
   transport.emit({
     type: "data-message",
-    data: JSON.stringify({ v: 2, type: "kem-ct", ct: bytesToBase64url(bytes) }),
+    data: JSON.stringify({ v: 3, type: "kem-ct", ct: bytesToBase64url(bytes) }),
   });
-  transport.emit({ type: "data-message", data: peer.confirm });
+  transport.emit({ type: "data-message", data: peer.confirm! });
   assertEquals((await ended).reason, "key-confirm-failed");
 });
 
@@ -641,9 +721,9 @@ Deno.test("enc frames arriving before the peer pubkey are buffered, then process
   await flushAsync();
   // The peer pubkey is delivered by the helper; the key needs the peer's
   // kem-ct too, so the enc confirm arriving first must be buffered, not dropped.
-  const peer = await scriptPeerHandshake(transport, fragmentSecret);
+  const peer = await scriptPeerHandshake(transport, fragmentSecret, "alice");
   const secure = waitForEvent(session, "secure");
-  transport.emit({ type: "data-message", data: peer.confirm });
+  transport.emit({ type: "data-message", data: peer.confirm! });
   transport.emit({ type: "data-message", data: peer.kemCt });
   await secure;
   assertEquals(session.status, "secure");
@@ -698,31 +778,25 @@ Deno.test("id-less chat (old client) emits chat with undefined id and sends no a
   await flushAsync();
 
   const secured = waitForEvent(session, "secure");
-  const { key, kemCt, confirm } = await scriptPeerHandshake(
-    transport,
-    fragmentSecret,
-  );
-  transport.emit({ type: "data-message", data: kemCt });
-  transport.emit({ type: "data-message", data: confirm });
+  const peer = await scriptPeerHandshake(transport, fragmentSecret, "alice");
+  transport.emit({ type: "data-message", data: peer.kemCt });
+  transport.emit({ type: "data-message", data: peer.confirm! });
   await secured;
 
   const chatEvt = waitForEvent(session, "chat");
-  const idless = await encryptPayload(key, {
+  const idless = await peer.send({
     type: "chat",
     content: "from an old client",
   });
-  transport.emit({ type: "data-message", data: JSON.stringify(idless) });
+  transport.emit({ type: "data-message", data: idless });
   const got = await chatEvt;
   assertEquals(got.text, "from an old client");
   assertEquals(got.id, undefined);
 
   // No delivered ack went out: decrypt everything the session sent.
   await flushAsync();
-  const encFrames = transport.sentData
-    .map((s) => JSON.parse(s))
-    .filter((f) => f.type === "enc");
-  for (const frame of encFrames) {
-    const payload = await decryptPayload(key, frame);
+  for (const frame of encSent(transport)) {
+    const payload = await peer.recv(frame);
     assertNotEquals(payload.type, "delivered");
   }
   session.end();
@@ -776,7 +850,7 @@ Deno.test("void behavior: sendChat during reconnecting throws and nothing is buf
 Deno.test("sendChat rejects with SendUnavailableError if peer disconnects mid-encrypt", async () => {
   const pair = await makeSecurePair();
   const sentBefore = pair.ta.sentData.length;
-  // Start the send but don't await it yet: encryptPayload's real WebCrypto
+  // Start the send but don't await it yet: the ratchet's real WebCrypto
   // call yields the event loop, giving the peer-left event (delivered via
   // the FakeTransport's synchronous listener + Session's microtask queue)
   // a chance to flip status away from "secure" before sendData would run.
@@ -974,8 +1048,8 @@ Deno.test("sendTyping before secure is a silent no-op — nothing sent, no throw
 });
 
 Deno.test("typing payloads arriving before key-confirm are ignored, and never replayed after", async () => {
-  // Scripted peer as in the id-less chat test: pubkey exchange first, then a
-  // typing frame BEFORE our key-confirm goes out.
+  // Scripted peer as in the id-less chat test, as Bob: it reads our
+  // key-confirm, then sends a typing frame BEFORE its own key-confirm.
   const { session, transport, fragmentSecret } = makeCreator();
   const events = collect(session);
   await session.start();
@@ -983,19 +1057,18 @@ Deno.test("typing payloads arriving before key-confirm are ignored, and never re
   transport.emit({ type: "data-open" });
   await flushAsync();
 
-  const { key, kemCt, confirm } = await scriptPeerHandshake(
-    transport,
-    fragmentSecret,
-  );
-  transport.emit({ type: "data-message", data: kemCt });
-  const typing = await encryptPayload(key, { type: "typing", active: true });
-  transport.emit({ type: "data-message", data: JSON.stringify(typing) });
+  const peer = await scriptPeerHandshake(transport, fragmentSecret, "bob");
+  transport.emit({ type: "data-message", data: peer.kemCt });
+  await flushAsync();
+  const ourConfirm = await peer.recv(encSent(transport)[0]);
+  const typing = await peer.send({ type: "typing", active: true });
+  transport.emit({ type: "data-message", data: typing });
   await flushAsync();
   assert(!events.some((e) => e.type === "peer-typing"));
 
   // The session still completes the handshake afterwards.
   const secured = waitForEvent(session, "secure");
-  transport.emit({ type: "data-message", data: confirm });
+  transport.emit({ type: "data-message", data: await peer.send(ourConfirm) });
   await secured;
   assert(!events.some((e) => e.type === "peer-typing")); // still not replayed
   session.end();
@@ -1275,14 +1348,11 @@ async function makeSecureLoneSender() {
   transport.emit({ type: "data-open" });
   await flushAsync();
   const secure = waitForEvent(session, "secure");
-  const { key, kemCt, confirm } = await scriptPeerHandshake(
-    transport,
-    fragmentSecret,
-  );
-  transport.emit({ type: "data-message", data: kemCt });
-  transport.emit({ type: "data-message", data: confirm });
+  const peer = await scriptPeerHandshake(transport, fragmentSecret, "alice");
+  transport.emit({ type: "data-message", data: peer.kemCt });
+  transport.emit({ type: "data-message", data: peer.confirm! });
   await secure;
-  return { session, transport, key };
+  return { session, transport, peer };
 }
 
 Deno.test("pendingAckId: a late file-cancel(reason:error) after file-done fails the stranded send with reason 'error'", async () => {
@@ -1291,16 +1361,16 @@ Deno.test("pendingAckId: a late file-cancel(reason:error) after file-done fails 
   // file-done (activeSend is already null by then) — without the fix, this
   // late cancel matched neither activeSend nor activeReceive and was
   // silently dropped, stranding the sender's bubble forever.
-  const { session, transport, key } = await makeSecureLoneSender();
+  const { session, transport, peer } = await makeSecureLoneSender();
   const id = session.sendFile(new File([new Uint8Array(1_000)], "a.bin"));
   await flushAsync(); // chunks + file-done fully sent; sender now awaits the ack
   const failed = waitForEvent(session, "file-failed");
-  const cancelFrame = await encryptPayload(key, {
+  const cancelFrame = await peer.send({
     type: "file-cancel",
     id,
     reason: "error",
   });
-  transport.emit({ type: "data-message", data: JSON.stringify(cancelFrame) });
+  transport.emit({ type: "data-message", data: cancelFrame });
   assertEquals(await failed, {
     type: "file-failed",
     id,
@@ -1366,13 +1436,15 @@ function parkNextEncrypt(): () => void {
   };
 }
 
-/** Decrypt every enc frame sent from index `from` on; null where `key` fails. */
-function decryptSent(transport: FakeTransport, from: number, key: CryptoKey) {
-  return Promise.all(
-    transport.sentData.slice(from).map((s) => JSON.parse(s))
-      .filter((f) => f.type === "enc")
-      .map((f) => decryptPayload(key, f).catch(() => null)),
-  );
+/** Feed every enc frame sent from index `from` on to `recv`, in order. */
+async function recvSent(
+  transport: FakeTransport,
+  from: number,
+  recv: (frameJson: string) => Promise<Payload>,
+) {
+  const out: Payload[] = [];
+  for (const frame of encSent(transport, from)) out.push(await recv(frame));
+  return out;
 }
 
 async function makeSecureLoneCreator() {
@@ -1381,16 +1453,21 @@ async function makeSecureLoneCreator() {
   made.transport.emit({ type: "peer-joined", peerId: "joiner-peer" });
   made.transport.emit({ type: "data-open" });
   await flushAsync();
-  const peer = await scriptPeerHandshake(made.transport, made.fragmentSecret);
+  const peer = await scriptPeerHandshake(
+    made.transport,
+    made.fragmentSecret,
+    "alice",
+  );
   const secure = waitForEvent(made.session, "secure");
   made.transport.emit({ type: "data-message", data: peer.kemCt });
-  made.transport.emit({ type: "data-message", data: peer.confirm });
+  made.transport.emit({ type: "data-message", data: peer.confirm! });
   await secure;
-  return { ...made, key: peer.key };
+  await recvSent(made.transport, 0, peer.recv); // the session's own confirm
+  return { ...made, peer };
 }
 
 Deno.test("crypto lane: typing, chat, typing, chat fired together reach the wire in call order", async () => {
-  const { session, transport, key } = await makeSecureLoneCreator();
+  const { session, transport, peer } = await makeSecureLoneCreator();
   const from = transport.sentData.length;
   const release = parkNextEncrypt();
   session.sendTyping(true);
@@ -1401,7 +1478,7 @@ Deno.test("crypto lane: typing, chat, typing, chat fired together reach the wire
   release();
   await Promise.all([first, second]);
   await flushAsync();
-  assertEquals(await decryptSent(transport, from, key), [
+  assertEquals(await recvSent(transport, from, peer.recv), [
     { type: "typing", active: true },
     { type: "chat", id: await first, content: "one" },
     { type: "typing", active: false },
@@ -1411,9 +1488,8 @@ Deno.test("crypto lane: typing, chat, typing, chat fired together reach the wire
   await flushAsync();
 });
 
-Deno.test("crypto lane: a payload queued before peer loss is dropped, never sent under the new key", async () => {
-  const { session, transport, fragmentSecret, key: oldKey } =
-    await makeSecureLoneCreator();
+Deno.test("crypto lane: a payload queued before peer loss is dropped, never sent under the new ratchet", async () => {
+  const { session, transport, fragmentSecret } = await makeSecureLoneCreator();
   const from = transport.sentData.length;
   const release = parkNextEncrypt();
   session.sendTyping(true); // in flight, parked
@@ -1422,24 +1498,32 @@ Deno.test("crypto lane: a payload queued before peer loss is dropped, never sent
   transport.emit({ type: "peer-left", peerId: "joiner-peer" });
   transport.emit({ type: "data-open" });
   await flushAsync();
-  const peer = await scriptPeerHandshake(transport, fragmentSecret);
+  const peer = await scriptPeerHandshake(transport, fragmentSecret, "alice");
   transport.emit({ type: "data-message", data: peer.kemCt });
   await flushAsync();
   release();
   const secure = waitForEvent(session, "secure");
-  transport.emit({ type: "data-message", data: peer.confirm });
+  transport.emit({ type: "data-message", data: peer.confirm! });
   await secure;
   await flushAsync();
+  // One enc frame since the loss, and it is the new handshake's confirm.
   assertEquals(
-    (await decryptSent(transport, from, oldKey)).filter(Boolean),
-    [],
-  );
-  assertEquals(
-    (await decryptSent(transport, from, peer.key)).map((p) => p?.type),
+    (await recvSent(transport, from, peer.recv)).map((p) => p.type),
     ["key-confirm"],
   );
   session.end();
   await flushAsync();
+});
+
+Deno.test("a dropped enc frame after confirm ends the session with integrity-failed", async () => {
+  const { session, peer, transport } = await makeSecureLoneCreator();
+  const events = collect(session);
+  await peer.send({ type: "chat", id: "AAAAAAAAAAA", content: "lost" });
+  const next = await peer.send({ type: "chat", content: "after the gap" });
+  const ended = waitForEvent(session, "ended");
+  transport.emit({ type: "data-message", data: next });
+  assertEquals((await ended).reason, "integrity-failed");
+  assert(!events.some((e) => e.type === "chat"));
 });
 
 Deno.test("crypto lane: end() waits its turn behind a busy lane and still delivers end", async () => {
