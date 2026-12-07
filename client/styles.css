@@ -856,12 +856,29 @@ a.start-new {
 .theme-select {
   width: 100%;
   min-height: 2.75rem;
-  padding: 0.5rem 0.625rem;
+  padding: 0.5rem 2.25rem 0.5rem 0.625rem;
   font: inherit;
   font-size: 0.9rem;
   border: 0.0625rem solid var(--border);
   border-radius: 0.5rem;
-  background: var(--surface-alt);
+  /* Native arrow can't be inset, so draw the chevron as two diagonals. */
+  appearance: none;
+  background:
+    linear-gradient(
+    to top right,
+    transparent calc(50% - 0.0625rem),
+    var(--text) 50%,
+    transparent calc(50% + 0.0625rem)
+  )
+    no-repeat right 1.2rem center / 0.35rem 0.35rem,
+    linear-gradient(
+    to top left,
+    transparent calc(50% - 0.0625rem),
+    var(--text) 50%,
+    transparent calc(50% + 0.0625rem)
+  )
+    no-repeat right 0.85rem center / 0.35rem 0.35rem,
+    var(--surface-alt);
   color: var(--text);
 }
 
