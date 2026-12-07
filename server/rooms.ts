@@ -93,7 +93,8 @@ export class RoomRegistry {
 
   constructor(options: RegistryOptions = {}) {
     this.#maxRooms = options.maxRooms ?? MAX_ROOMS;
-    this.#setTimeout = options.setTimeout ?? ((fn, ms) => setTimeout(fn, ms));
+    this.#setTimeout = options.setTimeout ??
+      ((fn, ms) => Number(setTimeout(fn, ms))); // see realTimers in client/webrtc-client.ts
     this.#clearTimeout = options.clearTimeout ?? ((id) => clearTimeout(id));
     this.#now = options.now ?? Date.now;
     this.#recoverySecret = options.recoverySecret;

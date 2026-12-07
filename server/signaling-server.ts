@@ -58,7 +58,7 @@ export function createSignalingHandler(
     const socketId = crypto.randomUUID();
     let roomId: string | undefined;
     let peerId: string | undefined;
-    let idleTimer: number | undefined;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
     const send = (msg: ServerMessage) => {
       if (socket.readyState === WebSocket.OPEN) {

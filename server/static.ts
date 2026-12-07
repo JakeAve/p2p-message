@@ -8,7 +8,7 @@ const repoRoot = new URL("../", import.meta.url);
  * the script without updating this constant fails tests, not production.
  */
 export const THEME_BOOT_SCRIPT_HASH =
-  "sha256-F7NeMJtAxDWGKR58UDe5oR8hJk7NfB6Iuf1hMRcXAw4=";
+  "sha256-un8I82TsT+HcKsmJssBNnDix3azpACRJbGKdCEJlv2s=";
 
 export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "content-security-policy":
