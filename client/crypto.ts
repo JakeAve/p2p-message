@@ -1,9 +1,5 @@
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
-import {
-  BINARY_FRAME_VERSION,
-  type Payload,
-  WIRE_VERSION,
-} from "../shared/wire.ts";
+import { BINARY_FRAME_VERSION } from "../shared/wire.ts";
 
 export function generateFragmentSecret(): Uint8Array<ArrayBuffer> {
   return crypto.getRandomValues(new Uint8Array(32));
@@ -131,28 +127,8 @@ export function hybridSecret(
 
 function importHkdfIkm(ikm: ArrayBuffer): Promise<CryptoKey> {
   return crypto.subtle.importKey("raw", ikm, "HKDF", false, [
-    "deriveKey",
     "deriveBits",
   ]);
-}
-
-export async function deriveSessionKey(
-  fragmentSecret: Uint8Array<ArrayBuffer>,
-  sharedSecret: ArrayBuffer,
-): Promise<CryptoKey> {
-  const ikm = await importHkdfIkm(sharedSecret);
-  return await crypto.subtle.deriveKey(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt: fragmentSecret,
-      info: new TextEncoder().encode("p2p-msg/session-key/v1"),
-    },
-    ikm,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"],
-  );
 }
 
 export async function deriveSafetyCode(
@@ -208,41 +184,6 @@ export function unpadPlaintext(padded: Uint8Array): Uint8Array {
     throw new Error("padding delimiter not found");
   }
   return padded.slice(0, delimiterIndex);
-}
-
-type StaticKeyFrame = { v: number; type: "enc"; iv: string; ct: string };
-
-export async function encryptPayload(
-  key: CryptoKey,
-  payload: Payload,
-): Promise<StaticKeyFrame> {
-  const plaintext = new TextEncoder().encode(JSON.stringify(payload));
-  const padded = padPlaintext(plaintext);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
-    key,
-    padded,
-  );
-  return {
-    v: WIRE_VERSION,
-    type: "enc",
-    iv: bytesToBase64url(iv),
-    ct: bytesToBase64url(new Uint8Array(ciphertext)),
-  };
-}
-
-export async function decryptPayload(
-  key: CryptoKey,
-  frame: StaticKeyFrame,
-): Promise<Payload> {
-  const padded = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: base64urlToBytes(frame.iv) },
-    key,
-    base64urlToBytes(frame.ct),
-  );
-  const plaintext = unpadPlaintext(new Uint8Array(padded));
-  return JSON.parse(new TextDecoder().decode(plaintext)) as Payload;
 }
 
 // --- File transfer framing (spec §1) ---
