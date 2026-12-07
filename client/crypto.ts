@@ -1,3 +1,4 @@
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import {
   BINARY_FRAME_VERSION,
   type EncryptedFrame,
@@ -82,6 +83,51 @@ export function deriveSharedSecret(
     privateKey,
     256,
   );
+}
+
+// --- ML-KEM-768 (FIPS 203), hybridized with the ECDH secret above ---
+// Each side publishes an encapsulation key, encapsulates to the other's, and
+// sends the ciphertext back. The session key then needs ECDH AND ML-KEM to be
+// broken: a "harvest now, decrypt later" quantum attacker gets neither secret.
+
+export type KemKeyPair = { publicKey: Uint8Array; secretKey: Uint8Array };
+
+export function generateKemKeyPair(): KemKeyPair {
+  return ml_kem768.keygen();
+}
+
+export function kemEncapsulate(
+  peerKemB64: string,
+): { ct: string; sharedSecret: Uint8Array } {
+  const { cipherText, sharedSecret } = ml_kem768.encapsulate(
+    base64urlToBytes(peerKemB64),
+  );
+  return { ct: bytesToBase64url(cipherText), sharedSecret };
+}
+
+export function kemDecapsulate(
+  ctB64: string,
+  secretKey: Uint8Array,
+): Uint8Array {
+  return ml_kem768.decapsulate(base64urlToBytes(ctB64), secretKey);
+}
+
+/** HKDF input for the hybrid: ECDH secret || both KEM secrets. Each KEM secret
+ * is ordered by the ECDH pubkey of the side that encapsulated it, so both
+ * peers build identical bytes without needing initiator/responder roles. */
+export function hybridSecret(
+  ecdh: ArrayBuffer,
+  mine: { pub: string; kemSecret: Uint8Array },
+  peer: { pub: string; kemSecret: Uint8Array },
+): ArrayBuffer {
+  const [lo, hi] = mine.pub < peer.pub ? [mine, peer] : [peer, mine];
+  const out = new Uint8Array(
+    ecdh.byteLength + lo.kemSecret.length + hi.kemSecret.length,
+  );
+  out.set(new Uint8Array(ecdh), 0);
+  out.set(lo.kemSecret, ecdh.byteLength);
+  out.set(hi.kemSecret, ecdh.byteLength + lo.kemSecret.length);
+  return out.buffer;
 }
 
 function importHkdfIkm(ikm: ArrayBuffer): Promise<CryptoKey> {

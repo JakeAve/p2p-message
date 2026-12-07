@@ -1,8 +1,9 @@
-export const WIRE_VERSION = 1;
+export const WIRE_VERSION = 2;
 
-export type PubkeyFrame = { v: 1; type: "pubkey"; key: string };
-export type EncryptedFrame = { v: 1; type: "enc"; iv: string; ct: string };
-export type Frame = PubkeyFrame | EncryptedFrame;
+export type PubkeyFrame = { v: 2; type: "pubkey"; key: string; kem: string };
+export type KemCtFrame = { v: 2; type: "kem-ct"; ct: string };
+export type EncryptedFrame = { v: 2; type: "enc"; iv: string; ct: string };
+export type Frame = PubkeyFrame | KemCtFrame | EncryptedFrame;
 
 export type FileCancelReason = "sender" | "receiver" | "error";
 
@@ -67,15 +68,22 @@ export function parseFrame(raw: string): Frame {
   if (obj.v !== WIRE_VERSION) {
     throw new WireError("bad-version");
   }
-  if (obj.type === "pubkey" && typeof obj.key === "string") {
-    return { v: 1, type: "pubkey", key: obj.key };
+  if (
+    obj.type === "pubkey" &&
+    typeof obj.key === "string" &&
+    typeof obj.kem === "string"
+  ) {
+    return { v: 2, type: "pubkey", key: obj.key, kem: obj.kem };
+  }
+  if (obj.type === "kem-ct" && typeof obj.ct === "string") {
+    return { v: 2, type: "kem-ct", ct: obj.ct };
   }
   if (
     obj.type === "enc" &&
     typeof obj.iv === "string" &&
     typeof obj.ct === "string"
   ) {
-    return { v: 1, type: "enc", iv: obj.iv, ct: obj.ct };
+    return { v: 2, type: "enc", iv: obj.iv, ct: obj.ct };
   }
   throw new WireError("bad-frame");
 }

@@ -3,6 +3,7 @@
 // (via the Transport interface) + crypto into a status-driven state machine.
 import {
   BinaryFrameError,
+  bytesToBase64url,
   decryptPayload,
   derivePathToken,
   deriveSafetyCode,
@@ -11,8 +12,13 @@ import {
   encryptPayload,
   exportPublicKeyRaw,
   generateEcdhKeyPair,
+  generateKemKeyPair,
   generateMessageId,
+  hybridSecret,
   importPublicKeyRaw,
+  kemDecapsulate,
+  kemEncapsulate,
+  type KemKeyPair,
   transcriptHash,
 } from "./crypto.ts";
 import {
@@ -158,7 +164,16 @@ export class Session {
   // Handshake state — fully reset on every (re)key by resetHandshakeState().
   private sessionKey: CryptoKey | null = null;
   private keyPair: CryptoKeyPair | null = null;
+  private kemKeyPair: KemKeyPair | null = null;
   private myPubB64 = "";
+  private myKemB64 = "";
+  private peerHalf: {
+    pub: string;
+    kem: string;
+    ecdh: ArrayBuffer;
+    myCt: string;
+    myKemSecret: Uint8Array;
+  } | null = null;
   private safetyCode = "";
   private expectedTranscriptHash = "";
   private confirmVerified = false;
@@ -530,13 +545,20 @@ export class Session {
     this.finish(reason);
   }
 
-  /** Spec §7.1: fresh ephemeral ECDH keys on every DataChannel open (first connect and every rekey). */
+  /** Spec §7.1: fresh ephemeral ECDH + ML-KEM keys on every DataChannel open (first connect and every rekey). */
   private async beginHandshake(): Promise<void> {
     this.resetHandshakeState();
     this.keyPair = await generateEcdhKeyPair();
+    this.kemKeyPair = generateKemKeyPair();
     this.myPubB64 = await exportPublicKeyRaw(this.keyPair.publicKey);
+    this.myKemB64 = bytesToBase64url(this.kemKeyPair.publicKey);
     this.transport.sendData(
-      JSON.stringify({ v: WIRE_VERSION, type: "pubkey", key: this.myPubB64 }),
+      JSON.stringify({
+        v: WIRE_VERSION,
+        type: "pubkey",
+        key: this.myPubB64,
+        kem: this.myKemB64,
+      }),
     );
     this.confirmTimer = this.timers.setTimeout(
       () => this.failHandshake(),
@@ -552,7 +574,10 @@ export class Session {
     }
     this.sessionKey = null;
     this.keyPair = null;
+    this.kemKeyPair = null;
     this.myPubB64 = "";
+    this.myKemB64 = "";
+    this.peerHalf = null;
     this.safetyCode = "";
     this.expectedTranscriptHash = "";
     this.confirmVerified = false;
@@ -574,7 +599,11 @@ export class Session {
       return;
     }
     if (frame.type === "pubkey") {
-      await this.handlePeerPubkey(frame.key);
+      await this.handlePeerPubkey(frame.key, frame.kem);
+      return;
+    }
+    if (frame.type === "kem-ct") {
+      await this.handlePeerKemCt(frame.ct);
       return;
     }
     if (!this.sessionKey) {
@@ -586,11 +615,41 @@ export class Session {
     await this.handleEncrypted(frame);
   }
 
-  private async handlePeerPubkey(peerPubB64: string): Promise<void> {
-    if (!this.keyPair || this.sessionKey) return; // out-of-phase or duplicate pubkey
+  private async handlePeerPubkey(
+    peerPubB64: string,
+    peerKemB64: string,
+  ): Promise<void> {
+    if (!this.keyPair || this.peerHalf || this.sessionKey) return; // out-of-phase or duplicate pubkey
     try {
       const peerKey = await importPublicKeyRaw(peerPubB64);
-      const shared = await deriveSharedSecret(this.keyPair.privateKey, peerKey);
+      const ecdh = await deriveSharedSecret(this.keyPair.privateKey, peerKey);
+      const { ct, sharedSecret } = kemEncapsulate(peerKemB64);
+      this.peerHalf = {
+        pub: peerPubB64,
+        kem: peerKemB64,
+        ecdh,
+        myCt: ct,
+        myKemSecret: sharedSecret,
+      };
+      this.transport.sendData(
+        JSON.stringify({ v: WIRE_VERSION, type: "kem-ct", ct }),
+      );
+    } catch {
+      this.failHandshake();
+    }
+  }
+
+  private async handlePeerKemCt(peerCtB64: string): Promise<void> {
+    const half = this.peerHalf;
+    const kemPair = this.kemKeyPair;
+    if (!half || !kemPair || this.sessionKey) return; // out-of-phase or duplicate
+    try {
+      const peerKemSecret = kemDecapsulate(peerCtB64, kemPair.secretKey);
+      const shared = hybridSecret(
+        half.ecdh,
+        { pub: this.myPubB64, kemSecret: half.myKemSecret },
+        { pub: half.pub, kemSecret: peerKemSecret },
+      );
       this.sessionKey = await deriveSessionKey(
         this.opts.fragmentSecret,
         shared,
@@ -599,10 +658,19 @@ export class Session {
         this.opts.fragmentSecret,
         shared,
       );
+      // Binds every public handshake value; "." is outside base64url.
       this.expectedTranscriptHash = await transcriptHash(
-        this.myPubB64,
-        peerPubB64,
+        `${this.myPubB64}.${this.myKemB64}.${half.myCt}`,
+        `${half.pub}.${half.kem}.${peerCtB64}`,
       );
+      // Raw secrets are no longer needed once the AES key exists. Best-effort
+      // wipe (JS can't guarantee no copies), and drop the references.
+      for (const b of [shared, half.ecdh]) new Uint8Array(b).fill(0);
+      for (const b of [peerKemSecret, half.myKemSecret, kemPair.secretKey]) {
+        b.fill(0);
+      }
+      this.peerHalf = null;
+      this.kemKeyPair = null;
       const confirm = await encryptPayload(this.sessionKey, {
         type: "key-confirm",
         transcriptHash: this.expectedTranscriptHash,
