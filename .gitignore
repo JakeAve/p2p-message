@@ -6,3 +6,7 @@ docs/*
 .worktrees/
 dist/
 .playwright-mcp/
+.playwright-profile/
+.impeccable/
+.claude/plans/
+.claude/settings.local.json
