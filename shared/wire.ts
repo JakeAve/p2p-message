@@ -15,6 +15,8 @@ export type FileOffer = {
   size: number;
   chunkSize: number;
   chunkCount: number;
+  /** base64url of the transfer's 32-byte AES-GCM key. */
+  key: string;
 };
 
 export type Payload =

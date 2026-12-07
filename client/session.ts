@@ -765,8 +765,7 @@ export class Session {
         }
         break;
       case "file-offer": {
-        const key = this.sessionKey;
-        if (!this.confirmVerified || !key) break;
+        if (!this.confirmVerified) break;
         if (this.activeReceive !== null || validateOffer(payload) !== null) {
           this.sendFileControl({
             type: "file-cancel",
@@ -775,7 +774,9 @@ export class Session {
           });
           break;
         }
-        this.activeReceive = new FileReceiveJob(payload, key);
+        const job = await FileReceiveJob.create(payload);
+        if (this._status !== "secure") break;
+        this.activeReceive = job;
         this.emit({
           type: "file-incoming",
           id: payload.id,
@@ -861,13 +862,12 @@ export class Session {
     const job = this.activeReceive;
     if (!job || !this.confirmVerified) return;
     try {
-      const res = await job.acceptFrame(frame);
-      if (!res.match) return;
+      const bytesDone = await job.acceptFrame(frame);
       this.emit({
         type: "file-progress",
         id: job.id,
         direction: "receive",
-        bytesDone: res.bytesDone,
+        bytesDone,
         bytesTotal: job.size,
       });
     } catch (err) {
@@ -903,9 +903,9 @@ export class Session {
   private async drainSendQueueLoop(): Promise<void> {
     while (this.sendQueue.length > 0) {
       const { id, file } = this.sendQueue.shift()!;
-      const key = this.sessionKey;
       if (
-        this._status !== "secure" || !key || !this.transport.dataOpen
+        this._status !== "secure" || !this.sessionKey ||
+        !this.transport.dataOpen
       ) {
         this.emit({
           type: "file-failed",
@@ -929,7 +929,6 @@ export class Session {
       }
       const job = new FileSendJob({
         id,
-        key,
         bytes,
         name: file.name.slice(0, MAX_FILE_NAME_CHARS),
         mime: file.type || "application/octet-stream",
