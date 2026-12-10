@@ -34,10 +34,9 @@ Deno.test("every EndReason maps to a screen with title, body, and a way forward"
   }
 });
 
-Deno.test("version screens offer Reload (standalone apps have no reload button)", () => {
+Deno.test("update-required offers Reload (standalone apps have no reload button)", () => {
   assertEquals(screenForEndReason("update-required"), UPDATE_REQUIRED_SCREEN);
   assertEquals(UPDATE_REQUIRED_SCREEN.reload, true);
-  assertEquals(VERSION_MISMATCH_SCREEN.reload, true);
 });
 
 Deno.test("key-confirm failure uses the pinned copy verbatim (C7)", () => {

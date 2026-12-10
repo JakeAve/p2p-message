@@ -111,9 +111,8 @@ export const NOT_FOUND_SCREEN: Screen = {
 export const VERSION_MISMATCH_SCREEN: Screen = {
   title: "Update required",
   body: "The other person's app speaks a different protocol version. Both " +
-    "of you should reload, then create a fresh link.",
+    "of you should start a new chat, then share a fresh link.",
   startNew: true,
-  reload: true,
 };
 
 /** The server turned this client away: its WIRE_VERSION is out of date. */
@@ -121,6 +120,6 @@ export const UPDATE_REQUIRED_SCREEN: Screen = {
   title: "Update required",
   body: "A newer version of this app is available, and this one can no " +
     "longer connect. Reload to update — nothing was sent.",
-  startNew: false,
+  startNew: true,
   reload: true,
 };

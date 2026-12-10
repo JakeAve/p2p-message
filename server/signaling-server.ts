@@ -39,30 +39,19 @@ export function createDefaultLimiters(): SignalingLimiters {
   };
 }
 
-/**
- * Turn away a client whose `?wire=` doesn't match this server's WIRE_VERSION,
- * before it can create or join a room. `wire === null` is a client from before
- * the check existed: it gets a bare close (its "lost contact" screen), since it
- * can't render an error code it has never heard of.
- */
-export function rejectOutdatedClient(
-  socket: WebSocket,
-  wire: string | null,
-): void {
-  socket.onopen = () => {
-    if (wire !== null) {
-      const msg: ServerMessage = { type: "error", code: "client-outdated" };
-      socket.send(JSON.stringify(msg));
-    }
-    socket.close(1008, "client-outdated");
-  };
-}
-
 export interface HandlerOptions {
   idleTimeoutMs?: number;
 }
 
-export type ConnectionHandler = (socket: WebSocket, remoteIp: string) => void;
+/**
+ * `outdated`: the client's `?wire=` differs from this server's WIRE_VERSION.
+ * It is told `client-outdated` and closed before it can create or join.
+ */
+export type ConnectionHandler = (
+  socket: WebSocket,
+  remoteIp: string,
+  outdated?: boolean,
+) => void;
 
 export function createSignalingHandler(
   registry: RoomRegistry = new RoomRegistry(),
@@ -72,7 +61,7 @@ export function createSignalingHandler(
   const idleTimeoutMs = options.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
   const encoder = new TextEncoder();
 
-  return (socket, remoteIp) => {
+  return (socket, remoteIp, outdated = false) => {
     // Rate-limiter key for this socket; never used in the protocol.
     const socketId = crypto.randomUUID();
     let roomId: string | undefined;
@@ -98,6 +87,11 @@ export function createSignalingHandler(
     socket.onopen = () => {
       if (!limiters.wsConn.check(remoteIp)) {
         socket.close(1013, "rate-limited");
+        return;
+      }
+      if (outdated) {
+        send({ type: "error", code: "client-outdated" });
+        socket.close(1008, "client-outdated");
         return;
       }
       resetIdle();

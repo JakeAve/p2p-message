@@ -1,9 +1,6 @@
 import "@std/dotenv/load";
 import { handleStaticRequest, withSecurityHeaders } from "./server/static.ts";
-import {
-  handleConnection,
-  rejectOutdatedClient,
-} from "./server/signaling-server.ts";
+import { handleConnection } from "./server/signaling-server.ts";
 import { WIRE_VERSION } from "./shared/wire.ts";
 import { getIceServers } from "./server/ice-config.ts";
 
@@ -34,9 +31,12 @@ async function route(
       // Connection may already be closed (client disconnected mid-handshake).
     }
     const { socket, response } = Deno.upgradeWebSocket(req);
+    // No ?wire= is a tab loaded before this check shipped: let it through
+    // (the peer-to-peer wire check still catches a real mismatch) rather
+    // than cutting off every compatible session on deploy.
     const wire = url.searchParams.get("wire");
-    if (wire === String(WIRE_VERSION)) handleConnection(socket, hostname);
-    else rejectOutdatedClient(socket, wire);
+    const outdated = wire !== null && wire !== String(WIRE_VERSION);
+    handleConnection(socket, hostname, outdated);
     return response;
   }
 

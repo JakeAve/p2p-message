@@ -71,11 +71,13 @@ Deno.test("HTTP routes and security headers", async (t) => {
     assertEquals(closeCode, 1008);
   });
 
-  await t.step("/ws with no ?wire= gets a bare close", async () => {
-    const { messages, closeCode } = await probeWs(base, "");
-    assertEquals(messages, []);
-    assertEquals(closeCode, 1008);
-  });
+  await t.step(
+    "/ws with no ?wire= (pre-check tab) is still served",
+    async () => {
+      const { messages } = await probeWs(base, "");
+      assertEquals(messages, [{ type: "pong" }]);
+    },
+  );
 
   await t.step("PWA manifest and icons are served", async () => {
     const res = await fetch(`${base}/manifest.webmanifest`);
