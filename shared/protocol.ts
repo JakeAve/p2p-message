@@ -36,7 +36,8 @@ export type ErrorCode =
   | "room-full" // room already at capacity
   | "room-exists" // create for a roomId already live
   | "config-invalid" // create with malformed roomId or non-finite timer values
-  | "rate-limited";
+  | "rate-limited"
+  | "client-outdated"; // ?wire= on /ws differs from the server's WIRE_VERSION
 
 export type RoomClosedReason =
   | "invite-expired"

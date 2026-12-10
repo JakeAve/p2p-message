@@ -3,6 +3,7 @@ import {
   INVALID_LINK_SCREEN,
   NOT_FOUND_SCREEN,
   screenForEndReason,
+  UPDATE_REQUIRED_SCREEN,
   VERSION_MISMATCH_SCREEN,
 } from "./screens.ts";
 import type { EndReason } from "../session.ts";
@@ -20,15 +21,23 @@ const ALL_REASONS: EndReason[] = [
   "signaling-lost",
   "version-mismatch",
   "integrity-failed",
+  "update-required",
 ];
 
-Deno.test("every EndReason maps to a screen with title, body, and a start-new link", () => {
+Deno.test("every EndReason maps to a screen with title, body, and a way forward", () => {
   for (const reason of ALL_REASONS) {
     const screen = screenForEndReason(reason);
     assert(screen.title.length > 0, `${reason} needs a title`);
     assert(screen.body.length > 0, `${reason} needs a body`);
-    assertEquals(screen.startNew, true, `${reason} should offer a fresh start`);
+    // Standalone PWAs have no browser chrome: every screen needs a button.
+    assert(screen.startNew || screen.reload, `${reason} is a dead end`);
   }
+});
+
+Deno.test("version screens offer Reload (standalone apps have no reload button)", () => {
+  assertEquals(screenForEndReason("update-required"), UPDATE_REQUIRED_SCREEN);
+  assertEquals(UPDATE_REQUIRED_SCREEN.reload, true);
+  assertEquals(VERSION_MISMATCH_SCREEN.reload, true);
 });
 
 Deno.test("key-confirm failure uses the pinned copy verbatim (C7)", () => {

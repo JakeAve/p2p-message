@@ -15,12 +15,21 @@ export function renderScreen(
   const body = el("p", "muted");
   body.textContent = screen.body;
   card.append(title, body);
-  if (screen.startNew) {
+  if (screen.startNew || screen.reload) {
     const actions = el("div", "actions");
-    const link = el("a", "start-new");
-    link.href = "/";
-    link.textContent = "Start a new chat";
-    actions.append(link);
+    if (screen.reload) {
+      const button = el("button", "btn btn-primary");
+      button.type = "button";
+      button.textContent = "Reload";
+      button.addEventListener("click", () => location.reload());
+      actions.append(button);
+    }
+    if (screen.startNew) {
+      const link = el("a", "start-new");
+      link.href = "/";
+      link.textContent = "Start a new chat";
+      actions.append(link);
+    }
     card.append(actions);
   }
   root.append(card);

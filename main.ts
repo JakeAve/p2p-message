@@ -1,6 +1,10 @@
 import "@std/dotenv/load";
 import { handleStaticRequest, withSecurityHeaders } from "./server/static.ts";
-import { handleConnection } from "./server/signaling-server.ts";
+import {
+  handleConnection,
+  rejectOutdatedClient,
+} from "./server/signaling-server.ts";
+import { WIRE_VERSION } from "./shared/wire.ts";
 import { getIceServers } from "./server/ice-config.ts";
 
 export async function handler(
@@ -30,7 +34,9 @@ async function route(
       // Connection may already be closed (client disconnected mid-handshake).
     }
     const { socket, response } = Deno.upgradeWebSocket(req);
-    handleConnection(socket, hostname);
+    const wire = url.searchParams.get("wire");
+    if (wire === String(WIRE_VERSION)) handleConnection(socket, hostname);
+    else rejectOutdatedClient(socket, wire);
     return response;
   }
 

@@ -1,6 +1,25 @@
 import { assert, assertEquals } from "@std/assert";
 import { handler } from "./main.ts";
 import { SECURITY_HEADERS } from "./server/static.ts";
+import { WIRE_VERSION } from "./shared/wire.ts";
+
+/** Open /ws with `query`, send a ping, and record what comes back. */
+function probeWs(
+  base: string,
+  query: string,
+): Promise<{ messages: unknown[]; closeCode: number }> {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(`${base.replace("http", "ws")}/ws${query}`);
+    const messages: unknown[] = [];
+    ws.onopen = () => ws.send(JSON.stringify({ type: "ping" }));
+    ws.onmessage = (e) => {
+      const msg = JSON.parse(e.data);
+      messages.push(msg);
+      if (msg.type === "pong") ws.close(1000);
+    };
+    ws.onclose = (e) => resolve({ messages, closeCode: e.code });
+  });
+}
 
 function assertSecurityHeaders(res: Response) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
@@ -39,6 +58,43 @@ Deno.test("HTTP routes and security headers", async (t) => {
       assertSecurityHeaders(res);
       await res.body?.cancel();
     }
+  });
+
+  await t.step("/ws with the current ?wire= is served normally", async () => {
+    const { messages } = await probeWs(base, `?wire=${WIRE_VERSION}`);
+    assertEquals(messages, [{ type: "pong" }]);
+  });
+
+  await t.step("/ws with a different ?wire= gets client-outdated", async () => {
+    const { messages, closeCode } = await probeWs(base, "?wire=0");
+    assertEquals(messages, [{ type: "error", code: "client-outdated" }]);
+    assertEquals(closeCode, 1008);
+  });
+
+  await t.step("/ws with no ?wire= gets a bare close", async () => {
+    const { messages, closeCode } = await probeWs(base, "");
+    assertEquals(messages, []);
+    assertEquals(closeCode, 1008);
+  });
+
+  await t.step("PWA manifest and icons are served", async () => {
+    const res = await fetch(`${base}/manifest.webmanifest`);
+    assertEquals(res.status, 200);
+    assertEquals(res.headers.get("content-type"), "application/manifest+json");
+    assertSecurityHeaders(res);
+    const manifest = await res.json();
+    assertEquals(manifest.start_url, "/");
+    assertEquals(manifest.display, "standalone");
+    const srcs = manifest.icons.map((i: { src: string }) => i.src);
+    for (const src of [...srcs, "/icons/apple-touch-icon.png"]) {
+      const icon = await fetch(`${base}${src}`);
+      assertEquals(icon.status, 200, src);
+      assertEquals(icon.headers.get("content-type"), "image/png", src);
+      await icon.body?.cancel();
+    }
+    const missing = await fetch(`${base}/icons/nope.png`);
+    assertEquals(missing.status, 404);
+    await missing.body?.cancel();
   });
 
   await t.step("GET /styles.css serves CSS with headers", async () => {

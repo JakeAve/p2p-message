@@ -24,11 +24,12 @@ import { initViewportHeight } from "./ui/viewport.ts";
 import { renderSettings } from "./ui/settings-dialog.ts";
 import { TypingSender, TypingTracker } from "./ui/typing.ts";
 import { realTimers } from "./webrtc-client.ts";
+import { WIRE_VERSION } from "../shared/wire.ts";
 
 const root = document.getElementById("app") as HTMLElement;
 const signalingUrl = `${
   location.protocol === "https:" ? "wss:" : "ws:"
-}//${location.host}/ws`;
+}//${location.host}/ws?wire=${WIRE_VERSION}`;
 
 /** Wire a started-or-starting Session to the chat UI. */
 function runSession(
@@ -115,6 +116,11 @@ function runSession(
   // Creator: share overlay on top of the (empty) chat until the peer joins.
   let shareView: ShareView | null = share ? renderShareView(root, share) : null;
   let hadSecure = false;
+  // The creator's address bar becomes the share link only once the server
+  // has made the room, so a reload after a rejected create (e.g.
+  // client-outdated) starts over at "/" instead of joining a room that
+  // never existed.
+  let addressBarSet = !share;
 
   // Background tabs throttle timers; retry a parked rejoin the moment the
   // tab is visible again (leave-the-page invites).
@@ -128,6 +134,10 @@ function runSession(
       case "status":
         if (event.status !== "secure") peerTyping.hide();
         chat.setStatusAttr(event.status);
+        if (!addressBarSet && event.status === "waiting-for-peer") {
+          history.replaceState(null, "", share!.link);
+          addressBarSet = true;
+        }
         if (
           shareView &&
           (event.status === "securing" || event.status === "secure")
@@ -193,6 +203,7 @@ function runSession(
           event.token,
         );
         history.replaceState(null, "", patched);
+        addressBarSet = true;
         shareView?.updateLink(patched);
         break;
       }
@@ -252,12 +263,10 @@ async function startCreator(opts: CreateOptions): Promise<void> {
   const fragmentSecret = generateFragmentSecret();
   const fragment = bytesToBase64url(fragmentSecret);
   const pathToken = await derivePathToken(fragmentSecret);
+  // runSession writes this to the address bar once the room exists, so a
+  // reload/crash after that can rejoin via the same recovery path a joiner
+  // uses; the "recovery-token" handler adds the token when it arrives.
   const link = buildShareLink(location.origin, pathToken, fragment);
-  // So a reload/crash after pairing can rejoin via the same recovery path a
-  // joiner already uses (the address bar otherwise never leaves "/"). Once
-  // the server issues a recovery token, the "recovery-token" event handler
-  // above patches this to include it.
-  history.replaceState(null, "", link);
 
   const session = new Session({
     role: "creator",

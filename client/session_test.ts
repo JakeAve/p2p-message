@@ -338,7 +338,7 @@ Deno.test("start() may only be called once", async () => {
   await assertRejects(() => session.start());
 });
 
-Deno.test("join errors map to EndReasons: room-not-found / room-full / room-exists / rate-limited / config-invalid", async () => {
+Deno.test("join errors map to EndReasons: room-not-found / room-full / room-exists / rate-limited / config-invalid / client-outdated", async () => {
   for (
     const [code, reason] of [
       ["room-not-found", "room-not-found"],
@@ -346,6 +346,7 @@ Deno.test("join errors map to EndReasons: room-not-found / room-full / room-exis
       ["room-exists", "room-full"],
       ["rate-limited", "rate-limited"],
       ["config-invalid", "signaling-lost"],
+      ["client-outdated", "update-required"],
     ] as const
   ) {
     const transport = new FakeTransport();

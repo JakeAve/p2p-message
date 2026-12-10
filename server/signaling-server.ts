@@ -39,6 +39,25 @@ export function createDefaultLimiters(): SignalingLimiters {
   };
 }
 
+/**
+ * Turn away a client whose `?wire=` doesn't match this server's WIRE_VERSION,
+ * before it can create or join a room. `wire === null` is a client from before
+ * the check existed: it gets a bare close (its "lost contact" screen), since it
+ * can't render an error code it has never heard of.
+ */
+export function rejectOutdatedClient(
+  socket: WebSocket,
+  wire: string | null,
+): void {
+  socket.onopen = () => {
+    if (wire !== null) {
+      const msg: ServerMessage = { type: "error", code: "client-outdated" };
+      socket.send(JSON.stringify(msg));
+    }
+    socket.close(1008, "client-outdated");
+  };
+}
+
 export interface HandlerOptions {
   idleTimeoutMs?: number;
 }

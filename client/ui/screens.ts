@@ -6,6 +6,9 @@ export interface Screen {
   body: string;
   /** Show the "Start a new chat" link back to `/`. */
   startNew: boolean;
+  /** Show a Reload button — installed (standalone) apps have no browser
+   * reload button, and reloading is how a stale client gets current code. */
+  reload?: boolean;
 }
 
 const GONE = "The conversation is gone. Nothing was stored on any server.";
@@ -77,6 +80,8 @@ export function screenForEndReason(reason: EndReason): Screen {
       };
     case "version-mismatch":
       return VERSION_MISMATCH_SCREEN;
+    case "update-required":
+      return UPDATE_REQUIRED_SCREEN;
     case "integrity-failed":
       return {
         title: "Secure connection broken",
@@ -106,6 +111,16 @@ export const NOT_FOUND_SCREEN: Screen = {
 export const VERSION_MISMATCH_SCREEN: Screen = {
   title: "Update required",
   body: "The other person's app speaks a different protocol version. Both " +
-    "of you should reload the page, then create a fresh link.",
+    "of you should reload, then create a fresh link.",
   startNew: true,
+  reload: true,
+};
+
+/** The server turned this client away: its WIRE_VERSION is out of date. */
+export const UPDATE_REQUIRED_SCREEN: Screen = {
+  title: "Update required",
+  body: "A newer version of this app is available, and this one can no " +
+    "longer connect. Reload to update — nothing was sent.",
+  startNew: false,
+  reload: true,
 };

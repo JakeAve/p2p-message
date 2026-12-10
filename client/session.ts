@@ -66,7 +66,8 @@ export type EndReason =
   | "rate-limited"
   | "signaling-lost"
   | "version-mismatch"
-  | "integrity-failed";
+  | "integrity-failed"
+  | "update-required";
 
 export type SessionEvent =
   | { type: "status"; status: SessionStatus }
@@ -572,6 +573,8 @@ export class Session {
       reason = "room-full";
     } else if (code === "rate-limited") {
       reason = "rate-limited";
+    } else if (code === "client-outdated") {
+      reason = "update-required";
     } else {
       reason = "signaling-lost"; // config-invalid: server clamps silently, should not occur
     }
