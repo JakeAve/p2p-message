@@ -47,6 +47,9 @@ const THEME_ROUTE = /^\/themes\/([a-z0-9-]{1,32})\.css$/;
 /** /favicons/<id>.svg — same id shape, one wax-seal recolor per theme. */
 const FAVICON_ROUTE = /^\/favicons\/([a-z0-9-]{1,32})\.svg$/;
 
+/** /icons/<name>.png — PWA icons rendered by scripts/generate-icons.ts. */
+const ICON_ROUTE = /^\/icons\/([a-z0-9-]{1,32})\.png$/;
+
 /** /og-images/<id>.png — same id shape, one static share-preview image per theme. */
 const OG_IMAGE_ROUTE = /^\/og-images\/([a-z0-9-]{1,32})\.png$/;
 
@@ -119,6 +122,12 @@ export async function handleStaticRequest(
   if (pathname === "/styles.css") {
     return await textAsset("client/styles.css", "text/css; charset=utf-8");
   }
+  if (pathname === "/manifest.webmanifest") {
+    return await textAsset(
+      "client/manifest.webmanifest",
+      "application/manifest+json",
+    );
+  }
   if (pathname === "/app.js") {
     return await serveAppJs();
   }
@@ -142,6 +151,14 @@ export async function handleStaticRequest(
       );
     } catch {
       return null; // registry/regex-shaped name but no such file
+    }
+  }
+  const icon = ICON_ROUTE.exec(pathname);
+  if (icon) {
+    try {
+      return await bytesAsset(`client/icons/${icon[1]}.png`, "image/png");
+    } catch {
+      return null;
     }
   }
   const ogImage = OG_IMAGE_ROUTE.exec(pathname);

@@ -43,7 +43,15 @@ export interface HandlerOptions {
   idleTimeoutMs?: number;
 }
 
-export type ConnectionHandler = (socket: WebSocket, remoteIp: string) => void;
+/**
+ * `outdated`: the client's `?wire=` differs from this server's WIRE_VERSION.
+ * It is told `client-outdated` and closed before it can create or join.
+ */
+export type ConnectionHandler = (
+  socket: WebSocket,
+  remoteIp: string,
+  outdated?: boolean,
+) => void;
 
 export function createSignalingHandler(
   registry: RoomRegistry = new RoomRegistry(),
@@ -53,7 +61,7 @@ export function createSignalingHandler(
   const idleTimeoutMs = options.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
   const encoder = new TextEncoder();
 
-  return (socket, remoteIp) => {
+  return (socket, remoteIp, outdated = false) => {
     // Rate-limiter key for this socket; never used in the protocol.
     const socketId = crypto.randomUUID();
     let roomId: string | undefined;
@@ -79,6 +87,11 @@ export function createSignalingHandler(
     socket.onopen = () => {
       if (!limiters.wsConn.check(remoteIp)) {
         socket.close(1013, "rate-limited");
+        return;
+      }
+      if (outdated) {
+        send({ type: "error", code: "client-outdated" });
+        socket.close(1008, "client-outdated");
         return;
       }
       resetIdle();

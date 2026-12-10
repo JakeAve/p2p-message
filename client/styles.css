@@ -711,6 +711,10 @@ video.attachment-preview {
 /* ===== Terminal screens ===== */
 .screen .actions {
   margin-top: 0.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem;
 }
 
 a.start-new {
