@@ -6,6 +6,7 @@ import {
 } from "../shared/protocol.ts";
 import { type PeerLink, RoomRegistry } from "./rooms.ts";
 import { SlidingWindowLimiter } from "./rate-limit.ts";
+import { type LogAttrs, logEvent, type Severity } from "./log.ts";
 
 /**
  * The only permitted log form of a path token: sha256 hex, first 8 chars
@@ -67,8 +68,40 @@ export function createSignalingHandler(
     let roomId: string | undefined;
     let peerId: string | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const openedAt = Date.now();
+    let signalsIn = 0;
+    let signalsRouted = 0;
+
+    /** Structured event; the room id is hashed, never logged raw. */
+    const ev = (name: string, attrs: LogAttrs = {}, sev: Severity = "INFO") => {
+      const rid = roomId;
+      if (rid === undefined) return logEvent(name, attrs, sev);
+      void hashRoomId(rid).then((h) =>
+        logEvent(name, { "room.id_hash": h, ...attrs }, sev)
+      );
+    };
+    const evFor = (
+      rid: string,
+      name: string,
+      attrs: LogAttrs,
+      sev: Severity = "INFO",
+    ) =>
+      void hashRoomId(rid).then((h) =>
+        logEvent(name, { "room.id_hash": h, ...attrs }, sev)
+      );
 
     const send = (msg: ServerMessage) => {
+      if (
+        msg.type === "room-closed" || msg.type === "peer-left" ||
+        msg.type === "peer-joined"
+      ) {
+        ev("room.notify", {
+          "msg.type": msg.type,
+          "room.closed_reason": msg.type === "room-closed"
+            ? msg.reason
+            : undefined,
+        });
+      }
       if (socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify(msg));
       }
@@ -86,14 +119,17 @@ export function createSignalingHandler(
 
     socket.onopen = () => {
       if (!limiters.wsConn.check(remoteIp)) {
+        ev("ws.rejected", { "ws.reason": "rate-limited" }, "WARN");
         socket.close(1013, "rate-limited");
         return;
       }
       if (outdated) {
+        ev("ws.rejected", { "ws.reason": "client-outdated" }, "WARN");
         send({ type: "error", code: "client-outdated" });
         socket.close(1008, "client-outdated");
         return;
       }
+      ev("ws.open");
       resetIdle();
     };
 
@@ -103,10 +139,16 @@ export function createSignalingHandler(
         typeof event.data !== "string" ||
         encoder.encode(event.data).length > MAX_ENVELOPE_BYTES
       ) {
+        ev("ws.rejected", { "ws.reason": "message-too-large" }, "WARN");
         socket.close(1009, "message too large");
         return;
       }
       if (!limiters.message.check(socketId)) {
+        ev(
+          "error.sent",
+          { "error.code": "rate-limited", "msg.type": "any" },
+          "WARN",
+        );
         send({ type: "error", code: "rate-limited" });
         return;
       }
@@ -115,6 +157,7 @@ export function createSignalingHandler(
       try {
         msg = JSON.parse(event.data) as ClientMessage;
       } catch {
+        ev("ws.rejected", { "ws.reason": "malformed" }, "WARN");
         socket.close(1008, "malformed message");
         return;
       }
@@ -126,10 +169,18 @@ export function createSignalingHandler(
 
         case "create": {
           if (peerId !== undefined) {
+            ev("error.sent", {
+              "error.code": "config-invalid",
+              "msg.type": "create",
+            }, "WARN");
             send({ type: "error", code: "config-invalid" }); // one room per socket
             break;
           }
           if (!limiters.create.check(remoteIp)) {
+            evFor(msg.roomId, "error.sent", {
+              "error.code": "rate-limited",
+              "msg.type": "create",
+            }, "WARN");
             send({ type: "error", code: "rate-limited" });
             break;
           }
@@ -140,13 +191,19 @@ export function createSignalingHandler(
             link,
           );
           if (!result.ok) {
+            evFor(msg.roomId, "error.sent", {
+              "error.code": result.code,
+              "msg.type": "create",
+            }, "WARN");
             send({ type: "error", code: result.code });
             break;
           }
           roomId = msg.roomId;
           peerId = result.peerId;
-          // Hashed token only — fire and forget (no await in the handler).
-          hashRoomId(msg.roomId).then((h) => console.log(`room ${h}: created`));
+          ev("room.created", {
+            "room.recoverable": result.recoveryToken !== undefined,
+            "room.invite_window_ms": msg.inviteWindowMs,
+          });
           send({
             type: "created",
             peerId: result.peerId,
@@ -159,15 +216,31 @@ export function createSignalingHandler(
 
         case "join": {
           if (peerId !== undefined) {
+            ev("error.sent", {
+              "error.code": "config-invalid",
+              "msg.type": "join",
+            }, "WARN");
             send({ type: "error", code: "config-invalid" });
             break;
           }
           if (!limiters.join.check(remoteIp)) {
+            evFor(msg.roomId, "error.sent", {
+              "error.code": "rate-limited",
+              "msg.type": "join",
+            }, "WARN");
             send({ type: "error", code: "rate-limited" });
             break;
           }
+          // A miss here that still joins means a recovery token rebuilt the
+          // room on this instance (the original instance's map was lost or
+          // lives elsewhere) — the signature of a multi-instance split.
+          const existed = registry.stateOf(msg.roomId) !== undefined;
           const result = registry.join(msg.roomId, link, msg.recoveryToken);
           if (!result.ok) {
+            evFor(msg.roomId, "room.join", {
+              "join.result": result.code,
+              "join.had_token": msg.recoveryToken !== undefined,
+            }, "WARN");
             send({ type: "error", code: result.code });
             if (result.code === "room-full") {
               // Fail-closed (spec §5): a third party gets no handshake metadata.
@@ -177,6 +250,13 @@ export function createSignalingHandler(
           }
           roomId = msg.roomId;
           peerId = result.peerId;
+          ev("room.join", {
+            "join.result": "ok",
+            "join.recovered": !existed,
+            "join.had_token": msg.recoveryToken !== undefined,
+            "room.participants": result.participants.length,
+            "room.state": registry.stateOf(msg.roomId),
+          }, !existed && result.participants.length === 0 ? "WARN" : "INFO");
           send({
             type: "joined",
             peerId: result.peerId,
@@ -195,12 +275,15 @@ export function createSignalingHandler(
             roomId !== undefined && peerId !== undefined &&
             msg.roomId === roomId
           ) {
+            signalsRouted++;
             registry.signal(roomId, peerId, msg.to, msg.payload);
           }
+          signalsIn++;
           break;
 
         case "leave": {
           if (roomId === undefined || peerId === undefined) break;
+          ev("room.leave");
           const r = roomId;
           const p = peerId;
           roomId = undefined;
@@ -211,7 +294,16 @@ export function createSignalingHandler(
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = (e) => {
+      ev("ws.close", {
+        "ws.code": e.code,
+        "ws.duration_ms": Date.now() - openedAt,
+        "ws.signals_in": signalsIn,
+        "ws.signals_routed": signalsRouted,
+        "room.state": roomId !== undefined
+          ? registry.stateOf(roomId)
+          : undefined,
+      });
       if (idleTimer !== undefined) {
         clearTimeout(idleTimer);
         idleTimer = undefined;
