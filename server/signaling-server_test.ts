@@ -406,15 +406,15 @@ Deno.test("create with invalid roomId: config-invalid", async () => {
   }
 });
 
-Deno.test("per-socket message rate limit: 21st message in a second is rejected", async () => {
+Deno.test("per-socket message rate limit: 201st message in a second is rejected", async () => {
   const { server, port } = startTestServer();
   const client = await TestClient.connect(port);
   try {
-    for (let i = 0; i < 20; i++) client.send({ type: "ping" });
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 200; i++) client.send({ type: "ping" });
+    for (let i = 0; i < 200; i++) {
       assertEquals(await client.next(), { type: "pong" });
     }
-    client.send({ type: "ping" }); // 21st inside the 1s window
+    client.send({ type: "ping" }); // 201st inside the 1s window
     assertEquals(await client.next(), { type: "error", code: "rate-limited" });
   } finally {
     await client.close();
