@@ -33,6 +33,13 @@ export interface RegistryOptions {
   recoverySecret?: string;
   /** Upper bound on a *paired* room's recovery, measured from pairedAt. */
   recoveryMaxAgeMs?: number;
+  /** Lifecycle hook for logging; gets the raw room id, so hash it before it
+   * leaves the process. Never throws into the registry. */
+  onEvent?: (
+    name: string,
+    roomId: string,
+    attrs: Record<string, string | number | boolean>,
+  ) => void;
 }
 
 export type CreateResult =
@@ -90,6 +97,7 @@ export class RoomRegistry {
   #now: () => number;
   #recoverySecret: string | undefined;
   #recoveryMaxAgeMs: number;
+  #onEvent: RegistryOptions["onEvent"];
 
   constructor(options: RegistryOptions = {}) {
     this.#maxRooms = options.maxRooms ?? MAX_ROOMS;
@@ -97,6 +105,7 @@ export class RoomRegistry {
       ((fn, ms) => Number(setTimeout(fn, ms))); // see realTimers in client/webrtc-client.ts
     this.#clearTimeout = options.clearTimeout ?? ((id) => clearTimeout(id));
     this.#now = options.now ?? Date.now;
+    this.#onEvent = options.onEvent;
     this.#recoverySecret = options.recoverySecret;
     this.#recoveryMaxAgeMs = options.recoveryMaxAgeMs ??
       DEFAULT_RECOVERY_MAX_AGE_MS;
@@ -104,6 +113,22 @@ export class RoomRegistry {
 
   get roomCount(): number {
     return this.#rooms.size;
+  }
+
+  #emit(
+    name: string,
+    room: Room,
+    attrs: Record<string, string | number | boolean> = {},
+  ): void {
+    try {
+      this.#onEvent?.(name, room.id, {
+        "room.state": room.state,
+        "room.age_ms": this.#now() - room.createdAt,
+        ...attrs,
+      });
+    } catch {
+      // logging must never break signaling
+    }
   }
 
   stateOf(roomId: string): RoomState | undefined {
@@ -176,6 +201,7 @@ export class RoomRegistry {
       this.#stopCountdown(room);
       room.state = "paired";
       room.pairedAt = this.#now();
+      this.#emit("room.paired", room);
     }
     // Computed AFTER the pairedAt stamp above, so a pairing join's token
     // reflects the room's new paired state for both the joiner (JoinResult)
@@ -210,12 +236,13 @@ export class RoomRegistry {
     fromPeerId: string,
     to: string,
     payload: unknown,
-  ): void {
+  ): boolean {
     const room = this.#rooms.get(roomId);
-    if (!room || !room.peers.has(fromPeerId)) return;
+    if (!room || !room.peers.has(fromPeerId)) return false;
     const target = room.peers.get(to);
-    if (!target) return; // dumb relay: unknown target is silently dropped
+    if (!target) return false; // dumb relay: unknown target is silently dropped
     target.send({ type: "signal", from: fromPeerId, payload });
+    return true;
   }
 
   /** Deliberate leave ("End chat"). Closes the room for everyone else. */
@@ -244,6 +271,9 @@ export class RoomRegistry {
         // First drop while the other peer remains: start the single
         // room-level grace countdown and tell the survivor.
         room.state = "grace";
+        this.#emit("room.grace", room, {
+          "room.grace_ms": room.graceDurationMs,
+        });
         this.#startCountdown(
           room,
           room.graceDurationMs,
@@ -317,6 +347,7 @@ export class RoomRegistry {
         () => this.#closeRoom(room, "grace-expired"),
       );
     }
+    this.#emit("room.recovered", room);
     return room;
   }
 
@@ -335,6 +366,10 @@ export class RoomRegistry {
   }
 
   #closeRoom(room: Room, reason: RoomClosedReason): void {
+    this.#emit("room.closed", room, {
+      "room.closed_reason": reason,
+      "room.sockets": room.peers.size,
+    });
     for (const link of room.peers.values()) {
       link.send({ type: "room-closed", reason });
       link.close();

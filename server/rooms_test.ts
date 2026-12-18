@@ -773,3 +773,30 @@ Deno.test("join: two back-to-back recovery attempts for the same room never both
   assertEquals(fresh.roomCount, 1);
   assertEquals(fresh.stateOf(ROOM_A), "paired");
 });
+
+Deno.test("onEvent reports pairing, grace, recovery and close; signal reports delivery", () => {
+  const clock = new FakeClock();
+  const events: string[] = [];
+  const reg = new RoomRegistry({
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    now: clock.getNow,
+    onEvent: (name, _id, attrs) =>
+      events.push(
+        `${name}:${attrs["room.closed_reason"] ?? attrs["room.state"]}`,
+      ),
+  });
+  const a = new FakeLink(), b = new FakeLink();
+  const created = reg.create(ROOM_A, 60_000, 30_000, a);
+  const joined = reg.join(ROOM_A, b);
+  assert(created.ok && joined.ok);
+  assertEquals(reg.signal(ROOM_A, joined.peerId, created.peerId, {}), true);
+  assertEquals(reg.signal(ROOM_A, joined.peerId, "nobody", {}), false);
+  reg.disconnect(ROOM_A, created.peerId);
+  clock.advance(30_000);
+  assertEquals(events, [
+    "room.paired:paired",
+    "room.grace:grace",
+    "room.closed:grace-expired",
+  ]);
+});

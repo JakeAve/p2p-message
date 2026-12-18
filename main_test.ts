@@ -127,3 +127,19 @@ Deno.test("HTTP routes and security headers", async (t) => {
 
   await server.shutdown();
 });
+
+Deno.test("/api/ice-servers answers 502 (not a hang or 500) when TURN minting fails", async () => {
+  const realFetch = globalThis.fetch;
+  Deno.env.set("CLOUDFLARE_TURN_KEY_ID", "k");
+  Deno.env.set("CLOUDFLARE_TURN_TOKEN", "t");
+  globalThis.fetch = () => Promise.reject(new Error("network down"));
+  try {
+    const res = await handler(new Request("http://x/api/ice-servers"));
+    assertEquals(res.status, 502);
+    await res.body?.cancel();
+  } finally {
+    globalThis.fetch = realFetch;
+    Deno.env.delete("CLOUDFLARE_TURN_KEY_ID");
+    Deno.env.delete("CLOUDFLARE_TURN_TOKEN");
+  }
+});
