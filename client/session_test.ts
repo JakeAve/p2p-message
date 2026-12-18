@@ -1542,3 +1542,27 @@ Deno.test("crypto lane: end() waits its turn behind a busy lane and still delive
   assert(pair.ta.calls.includes("leave"));
   assert(pair.ta.calls.includes("close"));
 });
+
+Deno.test("rejoin answered with room-full (our own stale socket) retries instead of ending", async () => {
+  const pair = await makeSecurePair();
+  pair.tb.respondToJoin = [{ type: "server-error", code: "room-full" }];
+  pair.tb.emit({ type: "signaling-lost" });
+  await flushAsync();
+  assertEquals(pair.b.status, "reconnecting");
+
+  // The stale seat has freed by the next retry.
+  pair.tb.respondToJoin = [{
+    type: "joined",
+    peerId: "joiner-peer-2",
+    participants: ["creator-peer"],
+    graceDurationMs: 120_000,
+  }];
+  const secureB = waitForEvent(pair.b, "secure");
+  await pair.timersB.tick(REJOIN_RETRY_MS);
+  pair.ta.emit({ type: "peer-joined", peerId: "joiner-peer-2" });
+  openData(pair.ta, pair.tb);
+  await secureB;
+  pair.a.end();
+  pair.b.end();
+  await flushAsync();
+});

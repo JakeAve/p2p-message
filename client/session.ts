@@ -560,6 +560,14 @@ export class Session {
       this.scheduleRejoin();
       return;
     }
+    if (code === "room-full" && this._status === "reconnecting") {
+      // Our own dead socket (a phone that slept, so it stopped pinging) can
+      // still hold our seat for up to the server's 60 s idle timeout, so a
+      // rejoin can be told "full" by ourselves. Keep retrying; the grace
+      // countdown ends the session if the seat never frees.
+      this.scheduleRejoin();
+      return;
+    }
     let reason: EndReason;
     if (code === "room-not-found") {
       // On a rejoin, "not found" means the room died while we were away:
