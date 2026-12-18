@@ -3,6 +3,7 @@ import { handleStaticRequest, withSecurityHeaders } from "./server/static.ts";
 import { handleConnection } from "./server/signaling-server.ts";
 import { WIRE_VERSION } from "./shared/wire.ts";
 import { getIceServers } from "./server/ice-config.ts";
+import { logEvent } from "./server/log.ts";
 
 export async function handler(
   req: Request,
@@ -41,10 +42,29 @@ async function route(
   }
 
   if (url.pathname === "/api/ice-servers") {
-    const config = await getIceServers();
-    return new Response(JSON.stringify(config), {
-      headers: { "content-type": "application/json" },
-    });
+    const t0 = performance.now();
+    try {
+      const config = await getIceServers();
+      logEvent("ice.servers", {
+        "ice.ok": true,
+        "ice.latency_ms": Math.round(performance.now() - t0),
+        "ice.has_turn": config.iceServers.some((s) =>
+          [s.urls].flat().some((u) => u.startsWith("turn"))
+        ),
+      });
+      return new Response(JSON.stringify(config), {
+        headers: { "content-type": "application/json" },
+      });
+    } catch (err) {
+      // Without this the client's connect() rejects and the page hangs.
+      logEvent("ice.servers", {
+        "ice.ok": false,
+        "ice.latency_ms": Math.round(performance.now() - t0),
+        "error.message": String(err instanceof Error ? err.message : err)
+          .slice(0, 200),
+      }, "ERROR");
+      return new Response("ICE configuration unavailable", { status: 502 });
+    }
   }
 
   const staticResponse = await handleStaticRequest(req);

@@ -275,8 +275,9 @@ export function createSignalingHandler(
             roomId !== undefined && peerId !== undefined &&
             msg.roomId === roomId
           ) {
-            signalsRouted++;
-            registry.signal(roomId, peerId, msg.to, msg.payload);
+            if (registry.signal(roomId, peerId, msg.to, msg.payload)) {
+              signalsRouted++;
+            }
           }
           signalsIn++;
           break;
@@ -331,6 +332,10 @@ export function parseOptionalMs(value: string | undefined): number | undefined {
 /** Default wiring for main.ts: one process-wide registry and limiter set. */
 export const handleConnection: ConnectionHandler = createSignalingHandler(
   new RoomRegistry({
+    onEvent: (name, rid, attrs) =>
+      void hashRoomId(rid).then((h) =>
+        logEvent(name, { "room.id_hash": h, ...attrs })
+      ),
     recoverySecret: Deno.env.get("ROOM_RECOVERY_SECRET"),
     recoveryMaxAgeMs: parseOptionalMs(
       Deno.env.get("ROOM_RECOVERY_MAX_AGE_MS"),
