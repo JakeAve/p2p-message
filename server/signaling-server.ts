@@ -36,7 +36,10 @@ export function createDefaultLimiters(): SignalingLimiters {
     wsConn: new SlidingWindowLimiter(10, 60_000),
     create: new SlidingWindowLimiter(10, 60_000),
     join: new SlidingWindowLimiter(30, 60_000),
-    message: new SlidingWindowLimiter(20, 1_000),
+    // A phone with TURN gathers dozens of ICE candidates in under a second
+    // (prod logs: 20 signals in 1.3 s tripped the old 20/s cap and ended the
+    // chat). Messages are size-capped, so this still bounds a flood.
+    message: new SlidingWindowLimiter(200, 1_000),
   };
 }
 
